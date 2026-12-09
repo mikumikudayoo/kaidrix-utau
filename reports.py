@@ -25,15 +25,16 @@ def fmt(value, unit=""):
 
 def samples_table(rows):
     lines = [
-        "| Recording | Result | Note | F0 (Hz) | SNR (dB) | Voicing (s) | Findings |",
-        "| --- | --- | --- | ---: | ---: | ---: | --- |",
+        "| Recording | Result | Bank inclusion | Note | F0 (Hz) | SNR (dB) | Voicing (s) | Findings |",
+        "| --- | --- | --- | --- | ---: | ---: | ---: | --- |",
     ]
     for row in rows:
         findings = ", ".join(row["reasons"]) or "—"
         if row.get("diagnostic"):
             findings += f" · [Plot]({row['diagnostic']})"
         lines.append(
-            f"| {row['source_filename']} | {row['status']} | {row.get('closest_note') or '—'} | "
+            f"| {row['source_filename']} | {row['status']} | {'Included' if row.get('included') else 'Excluded'} | "
+            f"{row.get('closest_note') or '—'} | "
             f"{fmt(row.get('median_f0_hz'))} | {fmt(row.get('snr_db'))} | "
             f"{fmt(row.get('voiced_duration_s'))} | {findings} |"
         )
@@ -109,7 +110,8 @@ def report(root):
         )
     editorial_path = delivery / "manual-assessment.md"
     editorial = editorial_path.read_text(encoding="utf-8").strip() if editorial_path.exists() else ""
-    speech = [row for row in rows if not row.get("breath")]
+    speech = [row for row in rows if not row.get("breath")
+              and row.get("phoneme_family") != "geminate" and not row.get("analysis_error")]
     breaths = [row for row in rows if row.get("breath")]
     review = [row for row in rows if row["status"] == "REVIEW"]
     retakes = [row for row in rows if row["status"] == "RETAKE"]
@@ -118,7 +120,8 @@ def report(root):
     actions = Counter(action for row in rows for action in row.get("actions", []))
     notes = Counter(row.get("closest_note") for row in speech if row.get("closest_note"))
     flags = Counter(flag for row in rows for flag in row.get("flags", []))
-    form = Counter((row.get("sample_rate_hz"), row.get("channel_count"), row.get("bit_depth")) for row in rows)
+    form = Counter((row["sample_rate_hz"], row["channel_count"], row["bit_depth"])
+                   for row in rows if "sample_rate_hz" in row)
     main_vowel = next((row for row in rows if row["alias"] == "あ" and not row.get("analysis_error")), None)
     counts = " · ".join(f"{summary['statuses'].get(status, 0)} {status}" for status in ("PASS", "RESTORED", "REVIEW", "RETAKE"))
     form_descriptions = " · ".join(f"{count} at {rate} Hz, {channels} channel(s), {bits}-bit" for (rate, channels, bits), count in form.items())
@@ -144,10 +147,11 @@ def report(root):
             f"from C4, and {fmt(main_vowel.get('snr_db'), ' dB')} estimated separation."
         )
     failure_sentence = (
-        f" Analysis failed for {len(failed)} recordings, which are excluded from the bank: "
+        f" Analysis failed for {len(failed)} and those takes are excluded. The filenames are "
         + ", ".join(row["source_filename"] for row in failed) + "."
         if failed else ""
     )
+    review_included = sum(bool(row.get("included")) for row in review)
     report_text = f"""# Kaidrix voicebank quality report
 
 Kaidrix supplied the recordings and confirmed permission for this private voicebank. The Drive inventory contained {len(rows)} WAV files. All were downloaded and {'measured' if not failed else f'{len(rows) - len(failed)} were measured'}. The original bytes are kept in a read-only, SHA-256-addressed archive with a filename manifest. Separate NFC working copies preserve the mapping to the original Drive spellings for {normalized_count} filenames that changed during normalization. The inventory found {len(manifest['normalization_collisions'])} normalization collisions and {len(manifest['duplicate_pcm_groups'])} groups with identical decoded PCM.
@@ -184,7 +188,7 @@ Stationary suppression uses a low-energy background profile with a separate chec
 
 The bank uses one Japanese CV pitch set with {summary['validation']['oto_count']} aliases. It covers {len(coverage['essential_supported'])} of {len(coverage['essential_definitions'])} declared modern core forms, with {len(coverage['essential_recorded'])} direct recordings and these pronunciation equivalents · {equivalent_aliases or 'none'}. Among the {len(coverage['optional_definitions'])} optional comparison forms, {len(coverage['optional_recorded'])} have recordings. Optional forms outside this bank are {missing_optional}. The build identified {len(coverage['alias_conflicts'])} alias conflicts and {len(coverage['unmapped_recordings'])} unmapped recordings.
 
-Timing follows each recording’s measured attack, vowel onset, sustain, and release. The bank keeps usable REVIEW entries available. [Alias map](alias-map.json) · [Installation and phoneme list](Kaidrix/README.md)
+Timing follows each recording’s measured attack, vowel onset, sustain, and release. Of {len(review)} REVIEW entries, {review_included} are included and {len(review) - review_included} are excluded. The table records the disposition for each take. [Alias map](alias-map.json) · [Installation and phoneme list](Kaidrix/README.md)
 
 {acoustic_screen}
 

@@ -8,6 +8,9 @@ from pathlib import Path
 import shutil
 from tempfile import NamedTemporaryFile
 import unicodedata
+import warnings
+
+import numpy as np
 
 from scipy.io import wavfile
 
@@ -25,8 +28,33 @@ def write_json(path, payload):
     os.replace(temporary, path)
 
 
+class RecordingInputError(ValueError):
+    """A recording whose bytes cannot serve as a WAV input."""
+
+
+def read_pcm(path):
+    """Reject damaged data while accepting benign non-audio chunks."""
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message=r"Reached EOF prematurely.*", category=wavfile.WavFileWarning)
+            rate, pcm = wavfile.read(path)
+    except (EOFError, ValueError, wavfile.WavFileWarning) as error:
+        raise RecordingInputError(str(error)) from error
+    except UnboundLocalError as error:
+        # SciPy can reach its return statement without PCM for a RIFF
+        # container that declares a format chunk but has no data chunk.
+        raise RecordingInputError("WAV has no readable PCM data chunk") from error
+    if not len(pcm):
+        raise RecordingInputError("Empty recording")
+    if rate <= 0 or len(pcm) / rate <= 0.001:
+        raise RecordingInputError("Recording is too short to generate a valid oto entry")
+    if pcm.dtype.kind == "f" and not np.all(np.isfinite(pcm)):
+        raise RecordingInputError("Non-finite sample data")
+    return rate, pcm
+
+
 def pcm_checksum(path):
-    rate, pcm = wavfile.read(path)
+    rate, pcm = read_pcm(path)
     digest = sha256(f"{rate}|{pcm.shape}|{pcm.dtype.str}|".encode())
     digest.update(pcm.tobytes())
     return digest.hexdigest()
@@ -103,9 +131,9 @@ def preserve(source, root, metadata=None):
         try:
             item["pcm_sha256"] = pcm_checksum(archive)
             groups[item["pcm_sha256"]].append(title)
-        except (ValueError, OSError) as error:
+        except RecordingInputError as error:
             item["pcm_sha256"] = None
-            failures.append({"source_filename": title, "reason": f"WAV decoding failed: {error}"})
+            item["input_error"] = str(error)
         names[normalized.casefold()].append(item)
         items.append(item)
 

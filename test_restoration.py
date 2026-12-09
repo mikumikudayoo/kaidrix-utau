@@ -3,6 +3,7 @@ from pathlib import Path
 import unittest
 
 import numpy as np
+from scipy import signal
 from scipy.io import wavfile
 
 from restoration import restore
@@ -61,6 +62,40 @@ class RestorationTests(unittest.TestCase):
         metrics = restore(self.source, self.destination, self.timing | {"median_f0_hz": 247.0})
         self.assertIn("low-frequency noise reduction", metrics["actions"], metrics)
         self.assertLess(metrics["restoration_profile_low_band_hz"], 100)
+
+    def test_peak_mask_preserves_weak_harmonic_beside_noise(self):
+        t = self.t
+        room = 0.006 * np.sin(2 * np.pi * 128 * t)
+        band = signal.butter(4, (1050, 1420), btype="bandpass", fs=self.sr, output="sos")
+        noise = signal.sosfilt(band, self.rng.normal(size=len(t)))
+        noise *= 0.004 / np.std(noise)
+        consonant = 0.035 * self.rng.normal(size=len(t)) * ((t > 0.65) & (t < 0.83))
+        envelope = np.clip((t - 0.83) / 0.10, 0, 1) * np.clip((2.13 - t) / 0.40, 0, 1)
+        voice = envelope * (
+            0.18 * np.sin(2 * np.pi * 247 * t) + 0.08 * np.sin(2 * np.pi * 741 * t)
+            + 0.0015 * np.sin(2 * np.pi * 1235 * t)
+        )
+        self.write(room + noise + consonant + voice)
+        metrics = restore(self.source, self.destination, self.timing)
+        self.assertIn("stationary noise reduction", metrics["actions"], metrics)
+        _, wet = wavfile.read(self.destination)
+        center = (t > 1.05) & (t < 1.53)
+        fifth_harmonic = np.exp(-2j * np.pi * 1235 * t[center])
+        relative = abs(fifth_harmonic @ (wet[center] / 32768)) / abs(fifth_harmonic @ voice[center])
+        self.assertGreater(20 * np.log10(relative), -1.55)
+
+    def test_uncertain_stop_burst_before_measured_onset_stays_dry(self):
+        burst = 0.045 * np.sin(2 * np.pi * 891 * self.t) * np.exp(-((self.t - 0.55) / 0.0025) ** 2)
+        self.write(self.make_voice() + burst)
+        row = self.timing | {"phoneme_family": "plosive", "artifacts": [
+            {"kind": "possible_handling_or_tap", "start_s": 0.541, "end_s": 0.559},
+        ]}
+        metrics = restore(self.source, self.destination, row)
+        self.assertIn("stationary noise reduction", metrics["actions"], metrics)
+        measured_burst = (self.t >= 0.541) & (self.t <= 0.559)
+        _, dry = wavfile.read(self.source)
+        _, wet = wavfile.read(self.destination)
+        np.testing.assert_array_equal(wet[measured_burst], dry[measured_burst])
 
     def test_breath_preserves_original_bytes(self):
         self.write(self.make_voice())

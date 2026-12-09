@@ -29,15 +29,16 @@ CLICK_REFERENCE_S = 0.150
 # largest excess was 4.8 dB; a 1.5 ms click at 2.5 times the vowel peak measured
 # about 28 dB. These are synthetic measurements, not recordings.
 CLICK_EXCESS_DB = 12.0
+# A concentrated short-window spectrum supports a tone, not a broadband impact.
+CLICK_TONAL_SHARE = 0.75
 # A narrowband high-frequency component must raise its ~290 Hz neighborhood this
 # far above the vowel's own median spectrum, and its peak must hold this share of
 # the 1.8 to 9 kHz energy.
 CHIRP_NOVELTY_DB = 12.0
 CHIRP_SHARE = 0.25
-# Above this novelty a peak is reported even on a harmonic position. On 40 seeded
-# clean, vibrato (up to 45 cents) and drifting (up to 300 cents) fixtures the
-# largest sustained-region novelty was 10.9 dB; fast chirps at -16 dB re the
-# vowel peak measured about 40 dB.
+# High novelty may support an off-harmonic peak close to the frequency
+# resolution limit. A peak precisely on a reliable voiced harmonic is ambiguous
+# regardless of level. Natural articulation can strongly change harmonic level.
 CHIRP_STRONG_DB = 24.0
 
 
@@ -363,7 +364,8 @@ def _extract(audio, rate, cfg):
         "broad_low_rejected": low_candidate & ~accepted_low,
         "harmonic_score": np.where(accepted_low, low_harm[0], np.where(yin_better, y_harm[0], p_harm[0])),
         "step": step, "strength": strength, "crest": _db(np.max(np.abs(frames), axis=1)) - _db(rms),
-        "smooth_hi": smooth_hi, "hi_hz": hi_hz, "click_excess": click_excess, "click_db": click_db,
+        "smooth_hi": smooth_hi, "raw_hi": spectral_hi, "hi_hz": hi_hz,
+        "click_excess": click_excess, "click_db": click_db,
     }
 
 
@@ -386,6 +388,15 @@ def _click_series(audio, rate, times, cfg):
     level = _db(np.sqrt(np.maximum(energy[starts + width] - energy[starts], 0) / width))
     reference = ndimage.median_filter(level, size=round(CLICK_REFERENCE_S / CLICK_STEP_S) | 1, mode="nearest")
     excess = level - reference
+    candidates = np.flatnonzero(excess >= CLICK_EXCESS_DB)
+    if candidates.size:
+        windows = np.lib.stride_tricks.sliding_window_view(high, width)[starts[candidates]]
+        power = abs(np.fft.rfft(windows * signal.windows.hann(width), axis=1)) ** 2
+        frequencies = np.fft.rfftfreq(width, 1 / rate)
+        high_power = power[:, frequencies >= 1700]
+        neighborhood = ndimage.convolve1d(high_power, np.ones(3), axis=1, mode="constant")
+        concentration = np.max(neighborhood, axis=1) / np.maximum(high_power.sum(axis=1), 1e-14)
+        excess[candidates[concentration >= CLICK_TONAL_SHARE]] = 0.0
     span = max(1, round(cfg.hop_s / CLICK_STEP_S)) | 1
     peak_excess = ndimage.maximum_filter1d(excess, size=span, mode="nearest")
     peak_level = ndimage.maximum_filter1d(level, size=span, mode="nearest")
@@ -411,6 +422,29 @@ def _initial_noise(db, hop_s):
 
 def _longest(groups, db):
     return max(groups, key=lambda group: (group[1] - group[0]) * 10 ** (np.median(db[slice(*group)]) / 45))
+
+
+def _onset_stop_bridge(features, onset_frame, vowel_frame, high_floor, burst, hop):
+    """Connect a short release to phonation when weak aspiration bridges it."""
+    search_start = max(0, vowel_frame - round(0.145 / hop))
+    bridge_min = max(3, round(0.025 / hop))
+    before = features["db_hi"]
+    for lo, hi in reversed(_groups(burst[search_start:onset_frame])):
+        lo += search_start
+        hi += search_start
+        if onset_frame - hi < bridge_min:
+            continue
+        ref = before[max(0, lo - round(0.16 / hop)) : max(0, lo - 1)]
+        if len(ref) < 4:
+            continue
+        floor = max(high_floor + 4.0, float(np.percentile(ref, 85)) + 2.5)
+        continuous = (before[hi:onset_frame] >= floor) & (features["narrowness"][hi:onset_frame] < 0.30)
+        # Require broadband support at both ends of the gap so that a lone
+        # pre-roll click cannot become a release on timing proximity alone.
+        split = len(continuous) // 2
+        if np.mean(continuous[:split]) >= 0.6 and np.mean(continuous[split:]) >= 0.6:
+            return lo
+    return onset_frame
 
 
 def _timing(features, shape, duration, cfg):
@@ -470,8 +504,11 @@ def _timing(features, shape, duration, cfg):
             high = (features["db_hi"] > max(high_floor + 7.5, voice_reference - 47)) & (features["hi_share"] > 0.09)
             broad = db >= max(initial_floor + 6.5, voice_reference - 34)
             if voice_family in {"fricative", "affricate", "plosive"}:
-                # Preserve the aspirated portion between a burst and periodic voicing.
-                activity = broad | high
+                # A narrow high-frequency ridge or bass-heavy rumble can meet
+                # the level gate without being part of an unvoiced consonant.
+                tonal = (features["hi_share"] > 0.72) & (features["narrowness"] > 0.29)
+                rumble = (features["low_share"] > 0.45) & (features["hi_share"] < 0.015)
+                activity = (broad | high) & ~(tonal | rumble)
             else:
                 activity = broad
             search_lo = max(0, onset_frame - round(lookback / hop))
@@ -480,7 +517,10 @@ def _timing(features, shape, duration, cfg):
                 if hi - lo >= 2 and vowel_frame + 1 - (search_lo + hi) <= round(gap / hop):
                     onset_frame = min(onset_frame, search_lo + lo)
                     break
-            if vowel_frame == onset_frame and voice_family in {"fricative", "affricate"}:
+            if voice_family in {"affricate", "plosive"}:
+                burst = high & (features["narrowness"] < 0.27)
+                onset_frame = _onset_stop_bridge(features, onset_frame, vowel_frame, high_floor, burst, hop)
+            if vowel_frame == onset_frame and voice_family in {"fricative", "affricate", "plosive"}:
                 flags.append("consonant_onset_uncertain")
         onset = max(0.0, times[onset_frame] - hop * 0.5)
         stable_gate = voice_reference - 10
@@ -684,26 +724,41 @@ def _vowel_chirp(features, sustained):
     reference = np.median(wide[sustained], axis=0)
     novelty = 10 * np.log10(np.maximum(wide, 1e-14) / np.maximum(reference, 1e-14))
     rows = np.arange(len(spectra))
-    strongest = np.argmax(novelty, axis=1)
+    radius = 3  # Half the support of the 3-bin and 5-bin smoothing stages.
+    strongest = np.argmax(novelty[:, radius:-radius], axis=1) + radius
     # The narrow peak nearest the novel band decides share and harmonicity.
-    offsets = np.arange(-3, 4)
-    neighborhood = np.clip(strongest[:, None] + offsets, 0, spectra.shape[1] - 1)
-    peak = neighborhood[rows, np.argmax(spectra[rows[:, None], neighborhood], axis=1)]
+    neighborhood = strongest[:, None] + np.arange(-radius, radius + 1)
+    raw = features["raw_hi"]
+    peak = neighborhood[rows, np.argmax(raw[rows[:, None], neighborhood], axis=1)]
     total = np.maximum(spectra.sum(axis=1), 1e-14) / 3
     share = spectra[rows, peak] / total
-    candidate = (novelty[rows, strongest] >= CHIRP_NOVELTY_DB) & (share >= CHIRP_SHARE)
-    # The vowel's own harmonics are narrowband too. A harmonic that drifts across
-    # a formant peak can dominate the band, so a moderately novel peak is accepted
-    # only between the frame's harmonics. A steady, moderate whistle on a harmonic
-    # is therefore missed.
+    frequencies = features["hi_hz"]
+    spacing = float(np.median(np.diff(frequencies)))
+    # The 1800 Hz search boundary may cut through a strong speech harmonic.
+    # An interior, well-resolved spectral peak is required.
+    complete_peak = (peak >= radius) & (peak < spectra.shape[1] - radius)
+    candidate = (novelty[rows, strongest] >= CHIRP_NOVELTY_DB) & (share >= CHIRP_SHARE) & complete_peak
+    # Estimate a peak between FFT bins. A 24 ms frame gives about 42 Hz/bin.
+    interior = np.clip(peak, 1, len(frequencies) - 2)
+    left, center, right = np.log(np.maximum(raw[rows[:, None], interior[:, None] + [-1, 0, 1]], 1e-14)).T
+    curvature = left - 2 * center + right
+    shift = np.divide(0.5 * (left - right), curvature, out=np.zeros(len(rows)), where=curvature < 0)
+    peak_hz = frequencies[peak] + spacing * np.clip(shift, -0.5, 0.5)
     f0 = features["f0"]
-    peak_hz = features["hi_hz"][peak]
-    resolution = 1.5 * float(np.median(np.diff(features["hi_hz"])))
     voiced = f0 > 0
     nearest = np.rint(peak_hz / np.where(voiced, f0, 1)) * f0
-    explained = voiced & (np.abs(peak_hz - nearest) <= resolution)
-    candidate &= ~(explained & (novelty[rows, strongest] < CHIRP_STRONG_DB))
-    return candidate
+    distance = np.abs(peak_hz - nearest)
+    exact_harmonic = voiced & (distance <= 0.6 * spacing)
+    near_harmonic = voiced & (distance <= 1.5 * spacing)
+    candidate &= ~(near_harmonic & (novelty[rows, strongest] < CHIRP_STRONG_DB))
+    result = np.zeros(len(sustained), dtype=bool)
+    # A moving ridge may cross a harmonic and stay clearly separate elsewhere.
+    # Keep its continuous candidate run when there is repeated off-harmonic evidence.
+    for lo, hi in _groups(sustained & candidate, 1):
+        evidence = np.count_nonzero(candidate[lo:hi] & ~exact_harmonic[lo:hi])
+        if evidence >= max(2, np.ceil(0.30 * (hi - lo))):
+            result[lo:hi] = candidate[lo:hi]
+    return result
 
 
 def _pitch_metrics(features, pitch_mask, voiced_mask, primary, shape, cfg):

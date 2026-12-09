@@ -19,6 +19,8 @@ import yaml
 from scipy.io import wavfile
 from scipy.signal import butter, resample_poly, sosfiltfilt
 
+from voicebank import is_breath
+
 ENGINE_TAG = "build/0.1.539"
 ENGINE_URL = (
     "https://raw.githubusercontent.com/openutau/OpenUtau/"
@@ -29,7 +31,7 @@ RATE = 44100
 HOP = 256
 TEMPO = 112
 TICKS_PER_BEAT = 480
-UNPITCHED = {"息", "br", "breath", "っ"}
+UNPITCHED = {"息", "br", "breath", "っ", "cl"}
 SILENCE_FLOOR = 1e-10
 FRQ_HEADER = struct.Struct("<8sid16si")
 PROBE_DURATION_MS = 160
@@ -153,6 +155,20 @@ def frequency_path(wav: Path) -> Path:
     return wav.with_name(f"{wav.stem}_{wav.suffix[1:]}.frq")
 
 
+def is_unpitched(alias: str) -> bool:
+    """Breaths and the geminate closure have no F0 to analyze or render."""
+    base = re.sub(r"_alt\d+$", "", alias)
+    return base in UNPITCHED or is_breath(base)
+
+
+def pitched_wavs(aliases: dict[str, "Oto"]) -> set[Path]:
+    """WAVs that should carry FRQ data: no alias of the file is unpitched."""
+    by_wav: dict[Path, list[str]] = {}
+    for alias, oto in aliases.items():
+        by_wav.setdefault(oto.wav, []).append(alias)
+    return {wav for wav, labels in by_wav.items() if not any(is_unpitched(a) for a in labels)}
+
+
 def parse_freq(raw: bytes) -> tuple[int, float, np.ndarray]:
     if len(raw) < FRQ_HEADER.size:
         raise ValueError("FREQ0003 data shorter than header")
@@ -247,7 +263,7 @@ def make_frequency_data(
         by_wav.setdefault(oto.wav, []).append(alias)
     result = []
     for wav, labels in by_wav.items():
-        if any(alias in UNPITCHED for alias in labels):
+        if any(is_unpitched(alias) for alias in labels):
             continue
         path = frequency_path(wav)
         row = (analysis or {}).get(wav.name, {})
@@ -361,7 +377,7 @@ def make_tests(output_dir: Path, alias_map: list[str]) -> dict[str, list[Note]]:
     available = set(alias_map)
     if not available:
         raise ValueError("No aliases available for test project")
-    ordered = sorted(available, key=lambda a: (a in UNPITCHED, a))
+    ordered = sorted(available, key=lambda a: (is_unpitched(a), a))
     coverage = sequential([(alias, 60, 360, 300) for alias in ordered])
     vowels = sequential([
         (alias, tone, duration, 180)
@@ -434,7 +450,7 @@ def measure_note(
     ]
     pitch = None
     voiced_ratio = None
-    if center.size >= time_to_samples(55) and note.lyric not in UNPITCHED:
+    if center.size >= time_to_samples(55) and not is_unpitched(note.lyric):
         analysis_audio = sosfiltfilt(pitch_filter(145), center)
         track = engine.f0(analysis_audio, method=0)
         voiced = track[track > 0]
@@ -599,7 +615,7 @@ def run_tests(
         ],
         "coverage_aliases_without_measurable_center_pitch": [
             note["lyric"] for note in report["renders"]["coverage"]["notes"]
-            if note["pitch_error_cents"] is None and note["lyric"] not in UNPITCHED
+            if note["pitch_error_cents"] is None and not is_unpitched(note["lyric"])
         ],
         "coverage_pitch_outliers_over_50_cents": [
             note["lyric"] for note in report["renders"]["coverage"]["notes"]

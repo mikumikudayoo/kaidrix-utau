@@ -87,11 +87,28 @@ def nfc(value: str) -> str:
     return unicodedata.normalize("NFC", value)
 
 
-def normalize_alias(raw: str) -> str:
-    """Normalize a filename label, recognizing supported katakana and romaji."""
-    raw = nfc(raw.strip())
+# Spacing voiced and semi-voiced sound marks do not compose under NFC or NFKC.
+SPACING_MARKS = str.maketrans({"\u309b": "\u3099", "\u309c": "\u309a"})
+
+
+def _recognize(raw: str) -> str:
     kana = "".join(chr(ord(ch) - 0x60) if "ァ" <= ch <= "ヶ" else ch for ch in raw)
     return nfc(FROM_ROMAJI.get(kana.casefold(), kana))
+
+
+def normalize_alias(raw: str) -> str:
+    """Normalize a filename label, recognizing supported katakana and romaji.
+
+    NFC handles decomposed kana from macOS and iOS file names. Half-width
+    katakana and full-width Latin letters are folded with NFKC only when the
+    folded form is a known alias, so other compatibility characters are kept.
+    """
+    raw = nfc(raw.strip().translate(SPACING_MARKS))
+    alias = _recognize(raw)
+    if alias in ROMAJI or is_breath(alias):
+        return alias
+    folded = _recognize(unicodedata.normalize("NFKC", raw))
+    return folded if folded in ROMAJI or is_breath(folded) else alias
 
 
 def is_breath(alias: str) -> bool:

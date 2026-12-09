@@ -153,6 +153,12 @@ def _reduce_noise(x, sr, interval, vowel_onset, onset, release_start, speech_end
         useful_frequency = _smoothstep((frequencies - 10) / 24)
         useful_frequency *= _smoothstep((1.35 * low_band_hz - frequencies) / (0.55 * low_band_hz))
     gain = 1 - (1 - gain) * useful_frequency[:, None]
+    # The frequency smoothing above spreads the attenuation of noise bins onto
+    # adjacent harmonic peaks. Taking the largest gain within one bin on either
+    # side keeps a resolved harmonic at its own gain. On the fan-noise fixtures this
+    # cut the largest harmonic deviation from the clean vowel by about a third
+    # while the noise-reduction error changed by 0.1 to 1.0 dB (see AUDIT.md).
+    gain = ndimage.maximum_filter1d(gain, size=3, axis=0)
     _, wet = signal.istft(spectrum * gain, sr, nperseg=size, noverlap=size - hop)
 
     # Blend in the time domain so window leakage cannot modify protected articulation.

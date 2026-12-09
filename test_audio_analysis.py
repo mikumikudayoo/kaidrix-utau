@@ -8,7 +8,8 @@ import numpy as np
 from scipy import signal
 from scipy.io import wavfile
 
-from audio_analysis import analyze, family, pitch_contour
+from audio_analysis import CLICK_EXCESS_DB, _extract, _mono, _sustained_mask, analyze, AnalysisConfig, family, pitch_contour, read_audio
+import synthetic_voice as sv
 
 
 class AnalysisTests(unittest.TestCase):
@@ -93,6 +94,110 @@ class AnalysisTests(unittest.TestCase):
                                 ("ん", "moraic_nasal"), ("息", "breath")):
             with self.subTest(alias=alias):
                 self.assertEqual(family(alias), expected)
+
+
+
+class SustainedVowelArtifactTests(unittest.TestCase):
+    """Artifacts over a voiced vowel were previously excluded by the voiced-frame gates."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.t = sv.timeline(3.0)
+
+    def analyze(self, audio, alias="あ"):
+        return analyze(sv.write(Path(self.temp.name) / "take.wav", audio), alias)
+
+    def within(self, row, kind):
+        return [a for a in row["artifacts"] if a["kind"] == kind and a["location"] == "within_speech"]
+
+    def test_click_inside_vowel_is_reported(self):
+        rng = np.random.default_rng(3)
+        audio = sv.take(3.0, 247, rng) + 0.0008 * rng.standard_normal(len(self.t)) + sv.click(self.t, 1.4)
+        row = self.analyze(audio)
+        clicks = self.within(row, "possible_click")
+        self.assertTrue(clicks, row["artifacts"])
+        self.assertTrue(any(c["start_s"] <= 1.4 <= c["end_s"] for c in clicks))
+
+    def test_fast_chirps_over_vowel_are_reported(self):
+        rng = np.random.default_rng(4)
+        audio = sv.take(3.0, 247, rng) + 0.0008 * rng.standard_normal(len(self.t))
+        row = self.analyze(audio + sv.bird_chirps(self.t, (1.30, 1.40, 1.50)))
+        self.assertTrue(self.within(row, "possible_chirp"), row["artifacts"])
+
+    def test_no_sustained_artifacts_on_clean_vibrato_drift_and_fades(self):
+        # Property over seeded variations: pitch 200 to 300 Hz, all five vowels,
+        # vibrato up to 40 cents, end sag up to 150 cents, drift up to 250 cents,
+        # fades of 0.1 to 0.7 s, and fan noise.
+        for seed in range(10):
+            with self.subTest(seed=seed):
+                rng = np.random.default_rng(500 + seed)
+                f0 = rng.uniform(200, 300)
+                depth, rate, sag = rng.uniform(0, 40), rng.uniform(4, 6.5), rng.uniform(-150, 0)
+                drift = rng.uniform(-250, 250) if seed % 3 == 0 else 0.0
+
+                def cents(t, depth=depth, rate=rate, sag=sag, drift=drift):
+                    return depth * np.sin(2 * np.pi * rate * t) + sag * np.clip((t - 1.1) / 0.5, 0, 1) + drift * t / 1.6
+
+                kind = "aiueo"[seed % 5]
+                audio = sv.take(3.0, f0, rng, kind, fall=rng.uniform(0.1, 0.7), cents=cents, peak=rng.uniform(0.03, 0.5))
+                audio += sv.fan(len(self.t), rng, rng.uniform(0.0003, 0.003))
+                row = self.analyze(audio)
+                self.assertEqual([], [a for a in row["artifacts"] if a["location"] == "within_speech"])
+
+    def test_click_threshold_margin_on_clean_vowels(self):
+        # The 12 dB click threshold should sit well above natural phonation.
+        worst = 0.0
+        for seed in range(4):
+            rng = np.random.default_rng(900 + seed)
+            path = sv.write(Path(self.temp.name) / "margin.wav", sv.take(3.0, 230 + 15 * seed, rng, "aiue"[seed]))
+            row = analyze(path, "あ")
+            rate, data, _ = read_audio(path)
+            features = _extract(_mono(data), rate, AnalysisConfig())
+            mask = _sustained_mask(features["times"], row)
+            worst = max(worst, float(np.max(features["click_excess"][mask])))
+        self.assertLess(worst, CLICK_EXCESS_DB / 2)
+
+
+class InvarianceTests(unittest.TestCase):
+    """Landmarks must not depend on recording gain, leading silence, or repetition."""
+
+    keys = ("consonant_onset_s", "vowel_onset_s", "stable_start_s", "stable_end_s", "useful_end_s", "speech_end_s")
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+
+    def measure(self, audio, alias, name="x.wav"):
+        return analyze(sv.write(Path(self.temp.name) / name, audio), alias)
+
+    def fricative_take(self, rng):
+        t = sv.timeline(3.0)
+        hiss = signal.sosfilt(signal.butter(4, 3500, btype="highpass", fs=sv.RATE, output="sos"), rng.standard_normal(len(t)))
+        audio = sv.take(3.0, 250, rng, start=0.72) + 0.03 * hiss * sv.envelope(t, 0.53, 0.73, 0.03, 0.03)
+        return audio + sv.fan(len(t), rng, 0.0007)
+
+    def test_gain_does_not_move_landmarks_or_pitch(self):
+        audio = self.fricative_take(np.random.default_rng(11))
+        base = self.measure(audio, "さ")
+        for gain in (0.25, 4.0):
+            with self.subTest(gain=gain):
+                row = self.measure(gain * audio, "さ", f"g{gain}.wav")
+                for key in self.keys:
+                    self.assertAlmostEqual(base[key], row[key], delta=0.0101)
+                self.assertAlmostEqual(base["median_f0_hz"], row["median_f0_hz"], delta=0.5)
+
+    def test_leading_silence_shifts_landmarks_exactly(self):
+        rng = np.random.default_rng(12)
+        audio = self.fricative_take(rng)
+        shifted = np.r_[0.0007 * rng.standard_normal(round(0.3 * sv.RATE)), audio]
+        base, row = self.measure(audio, "さ"), self.measure(shifted, "さ", "s.wav")
+        for key in self.keys:
+            self.assertAlmostEqual(base[key] + 0.3, row[key], delta=0.0101)
+
+    def test_analysis_is_deterministic(self):
+        audio = self.fricative_take(np.random.default_rng(13))
+        self.assertEqual(self.measure(audio, "さ"), self.measure(audio, "さ", "again.wav"))
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 from pipeline import package
 from preservation import checksum, write_json
-from synthesis import frequency_path, parse_freq
+from synthesis import frequency_path, parse_freq, pitched_wavs, read_oto
 
 
 def seal(root):
@@ -17,10 +17,13 @@ def seal(root):
     summary_path = directory / "build-summary.json"
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     frequency_files = set(bank.glob("*.frq"))
-    expected = {frequency_path(wav) for wav in bank.glob("*.wav")
-                if wav.name != "息.wav"}
+    # Use the same rule as synthesis.make_frequency_data: a WAV gets FRQ data
+    # unless one of its oto aliases is a breath or the geminate closure.
+    expected = {frequency_path(wav) for wav in pitched_wavs(read_oto(bank))}
     if frequency_files and frequency_files != expected:
-        raise ValueError("Frequency files do not match the voiced WAV inventory")
+        missing = sorted(path.name for path in expected - frequency_files)
+        extra = sorted(path.name for path in frequency_files - expected)
+        raise ValueError(f"Frequency files do not match the voiced WAV inventory. Missing {missing}, unexpected {extra}")
     for frequency_file in frequency_files:
         parse_freq(frequency_file.read_bytes())
     with TemporaryDirectory(dir=directory) as temporary:

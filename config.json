@@ -7,7 +7,8 @@
     "long_trailing_silence",
     "possible_handling_or_tap",
     "external_transient",
-    "possible_chirp"
+    "possible_chirp",
+    "possible_click"
   ],
   "overrides": {}
 }

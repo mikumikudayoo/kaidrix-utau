@@ -19,6 +19,28 @@ except ImportError:
     parselmouth = None
 
 
+# Click detection inside the sustained vowel. A 4 ms window holds about one
+# glottal period at C4, so steady phonation varies by a few dB between windows.
+CLICK_WINDOW_S = 0.004
+CLICK_STEP_S = 0.002
+CLICK_REFERENCE_S = 0.150
+# A click must exceed the local high-band median by this much. On 60 seeded
+# synthetic vowels with jitter, shimmer, vibrato, end sag and fan noise the
+# largest excess was 4.8 dB; a 1.5 ms click at 2.5 times the vowel peak measured
+# about 28 dB. These are synthetic measurements, not recordings.
+CLICK_EXCESS_DB = 12.0
+# A narrowband high-frequency component must raise its ~290 Hz neighborhood this
+# far above the vowel's own median spectrum, and its peak must hold this share of
+# the 1.8 to 9 kHz energy.
+CHIRP_NOVELTY_DB = 12.0
+CHIRP_SHARE = 0.25
+# Above this novelty a peak is reported even on a harmonic position. On 40 seeded
+# clean, vibrato (up to 45 cents) and drifting (up to 300 cents) fixtures the
+# largest sustained-region novelty was 10.9 dB; fast chirps at -16 dB re the
+# vowel peak measured about 40 dB.
+CHIRP_STRONG_DB = 24.0
+
+
 @dataclass(frozen=True)
 class AnalysisConfig:
     hop_s: float = 0.010
@@ -281,13 +303,17 @@ def _extract(audio, rate, cfg):
     db_mid, mid_share = band(650, min(3500, rate / 2))
     _, low_share = band(20, 150)
     db_voice, _ = band(180, min(4200, rate / 2))
-    spectral_hi = power[:, (freq >= 1800) & (freq <= min(9000, rate / 2))]
+    hi_band = (freq >= 1800) & (freq <= min(9000, rate / 2))
+    spectral_hi = power[:, hi_band]
+    hi_hz = freq[hi_band]
     if spectral_hi.shape[1] >= 3:
         smooth_hi = ndimage.convolve1d(spectral_hi, np.ones(3), axis=1, mode="constant")
         narrowness = np.max(smooth_hi, axis=1) / np.maximum(spectral_hi.sum(axis=1), 1e-14)
         ridge_hz = freq[(freq >= 1800) & (freq <= min(9000, rate / 2))][np.argmax(smooth_hi, axis=1)]
     else:
+        smooth_hi = np.zeros((len(times), 0))
         narrowness = ridge_hz = np.zeros(len(times))
+    click_excess, click_db = _click_series(audio, rate, times, cfg)
     # Sub-180-Hz rumble interferes with periodicity in some source recordings.
     # This filter only feeds estimators. Original samples still feed all level,
     # artifact, waveform and frequency-domain checks.
@@ -337,7 +363,34 @@ def _extract(audio, rate, cfg):
         "broad_low_rejected": low_candidate & ~accepted_low,
         "harmonic_score": np.where(accepted_low, low_harm[0], np.where(yin_better, y_harm[0], p_harm[0])),
         "step": step, "strength": strength, "crest": _db(np.max(np.abs(frames), axis=1)) - _db(rms),
+        "smooth_hi": smooth_hi, "hi_hz": hi_hz, "click_excess": click_excess, "click_db": click_db,
     }
+
+
+def _click_series(audio, rate, times, cfg):
+    """Short-window high-band level and its excess over a local median.
+
+    A 24 ms analysis frame dilutes a 1 to 3 ms click below the frame-level crest
+    and envelope thresholds when it lands on a loud vowel. A 4 ms window on a
+    2 kHz high-pass keeps the click concentrated, while a sustained vowel's
+    glottal pulses repeat every few milliseconds and keep the local median high.
+    """
+    if rate < 8000 or len(audio) < round(0.050 * rate):
+        return np.zeros(len(times)), np.full(len(times), -140.0)
+    sos = signal.butter(4, 2000, btype="highpass", fs=rate, output="sos")
+    high = signal.sosfiltfilt(sos, audio)
+    width = max(8, round(CLICK_WINDOW_S * rate))
+    step = max(1, round(CLICK_STEP_S * rate))
+    energy = np.r_[0.0, np.cumsum(high ** 2)]
+    starts = np.arange(0, max(1, len(high) - width + 1), step)
+    level = _db(np.sqrt(np.maximum(energy[starts + width] - energy[starts], 0) / width))
+    reference = ndimage.median_filter(level, size=round(CLICK_REFERENCE_S / CLICK_STEP_S) | 1, mode="nearest")
+    excess = level - reference
+    span = max(1, round(cfg.hop_s / CLICK_STEP_S)) | 1
+    peak_excess = ndimage.maximum_filter1d(excess, size=span, mode="nearest")
+    peak_level = ndimage.maximum_filter1d(level, size=span, mode="nearest")
+    index = np.clip(np.rint((times * rate - width / 2) / step).astype(int), 0, len(starts) - 1)
+    return peak_excess[index], peak_level[index]
 
 
 def _initial_noise(db, hop_s):
@@ -575,10 +628,18 @@ def _artifact_candidates(features, timing, floor, shape, duration, cfg):
         tap &= outside
     handling = (rub | tap) & ~initial
     miscellaneous = outside & ~chirp & ~handling & (db - local > 11.0) & (db - top_floor > 13.0) & ~voiced
+    click = np.zeros(len(times), dtype=bool)
+    sustained = _sustained_mask(times, timing)
+    if shape not in {"breath", "geminate"} and np.any(sustained):
+        # Voiced frames are excluded from the other detectors, so a click or a
+        # chirp over the held vowel was previously invisible.
+        click = sustained & (features["click_excess"] >= CLICK_EXCESS_DB) & (features["click_db"] > top_floor)
+        chirp |= sustained & _vowel_chirp(features, sustained)
     result = []
     for kind, mask, minimum, maximum in (
         ("possible_chirp", chirp, 0.025, 0.75),
         ("possible_handling_or_tap", handling, 0.015, 1.0),
+        ("possible_click", click & ~handling, 0.0, 0.06),
         ("external_transient", miscellaneous, 0.010, 0.40),
     ):
         for lo, hi in _groups(mask, 1):
@@ -599,6 +660,50 @@ def _artifact_candidates(features, timing, floor, shape, duration, cfg):
                 "peak_dbfs": round(float(np.max(db[segment])), 2),
             })
     return sorted(result, key=lambda a: (a["start_s"], a["kind"]))
+
+
+def _sustained_mask(times, timing):
+    """Frames of the held vowel, away from the consonant transition and the release."""
+    vowel, stable_lo = timing.get("vowel_onset_s"), timing.get("stable_start_s")
+    stable_hi = timing.get("stable_end_s")
+    if vowel is None or stable_lo is None or stable_hi is None:
+        return np.zeros(len(times), dtype=bool)
+    release = timing.get("release_start_s")
+    upper = min(stable_hi, release) if release is not None else stable_hi
+    return (times >= max(vowel + 0.06, stable_lo)) & (times <= upper - 0.02)
+
+
+def _vowel_chirp(features, sustained):
+    """Narrowband high-frequency energy that the vowel's own spectrum does not explain."""
+    spectra = features["smooth_hi"]
+    if spectra.shape[1] < 9 or np.count_nonzero(sustained) < 10:
+        return np.zeros(len(sustained), dtype=bool)
+    # Novelty is measured over about 290 Hz so that vibrato or drift moving a
+    # harmonic within its neighborhood does not count as new energy.
+    wide = ndimage.uniform_filter1d(spectra, size=5, axis=1, mode="nearest")
+    reference = np.median(wide[sustained], axis=0)
+    novelty = 10 * np.log10(np.maximum(wide, 1e-14) / np.maximum(reference, 1e-14))
+    rows = np.arange(len(spectra))
+    strongest = np.argmax(novelty, axis=1)
+    # The narrow peak nearest the novel band decides share and harmonicity.
+    offsets = np.arange(-3, 4)
+    neighborhood = np.clip(strongest[:, None] + offsets, 0, spectra.shape[1] - 1)
+    peak = neighborhood[rows, np.argmax(spectra[rows[:, None], neighborhood], axis=1)]
+    total = np.maximum(spectra.sum(axis=1), 1e-14) / 3
+    share = spectra[rows, peak] / total
+    candidate = (novelty[rows, strongest] >= CHIRP_NOVELTY_DB) & (share >= CHIRP_SHARE)
+    # The vowel's own harmonics are narrowband too. A harmonic that drifts across
+    # a formant peak can dominate the band, so a moderately novel peak is accepted
+    # only between the frame's harmonics. A steady, moderate whistle on a harmonic
+    # is therefore missed.
+    f0 = features["f0"]
+    peak_hz = features["hi_hz"][peak]
+    resolution = 1.5 * float(np.median(np.diff(features["hi_hz"])))
+    voiced = f0 > 0
+    nearest = np.rint(peak_hz / np.where(voiced, f0, 1)) * f0
+    explained = voiced & (np.abs(peak_hz - nearest) <= resolution)
+    candidate &= ~(explained & (novelty[rows, strongest] < CHIRP_STRONG_DB))
+    return candidate
 
 
 def _pitch_metrics(features, pitch_mask, voiced_mask, primary, shape, cfg):

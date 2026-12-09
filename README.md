@@ -31,6 +31,22 @@ Clicks and narrowband chirps over the held vowel are reported as `possible_click
 
 To update a recording, substitute the new WAV in the private input directory and run the same command. The content-addressed cache reuses analysis and restoration for unchanged source hashes, analysis code, dependencies, and audio options. Output is rebuilt so aliases and artifacts reflect the full current input. An unreadable or inconsistent cache entry is recomputed from the working copy. The installable ZIP uses fixed entry timestamps, so identical inputs give an identical archive SHA-256. Keep the source name, including decomposed Unicode spelling, if preserving the original inventory. Use a configuration copy with `--config` to adjust restoration thresholds or specify evidence-backed per-file timing and status overrides. Any `status` override requires a written `reason`. Settings are keyed by NFC filename. Set `sha256` on an override to apply it only to that exact take. Keep recording-specific overrides in a private configuration file. Pitch is analyzed without modifying the samples' pitch.
 
+Recording-specific landmark corrections can also live in a separate private file passed with `--overrides private/overrides.json`. Do not commit that file. Its format is `{"schema": 1, "overrides": {"<NFC filename>.wav": {...}}}`. Each entry needs:
+
+- `sha256` of the source take, so a retake never inherits it;
+- `timing` with any of `consonant_onset_s`, `vowel_onset_s`, `stable_start_s`, `stable_end_s`, `useful_end_s`;
+- `reason`, `evidence`, and `confidence` (`low`, `medium` or `high`).
+
+Private entries replace config entries for the same file. The build:
+
+- refuses landmarks out of order;
+- stores each automatic value next to its override under `timing_overrides` in `sample-analysis.json`;
+- lists applied and stale overrides in `build-summary.json`.
+
+Overrides are part of the cache key, so incremental rebuilds keep them.
+
+Romaji aliases follow Japanese IME spelling. `si zi ti tu di du tyu dyu` name different syllables in Kunrei/IME and in romaji UTAU lists, so the bank does not emit them. Use hiragana, or `swi zwi thi twu dhi dwu thu dhu` for すぃ ずぃ てぃ とぅ でぃ どぅ てゅ でゅ. See `CV_OTO_REFINEMENT.md`.
+
 ## Synthesis and sealing
 
 `synthesis.py` can create USTX test projects without a renderer. To render locally, use `--worldline` with the official Linux x64 native library from OpenUtau [build/0.1.539](https://github.com/stakira/OpenUtau/releases/tag/build%2F0.1.539) for the pinned headless reproduction. Use the Linux release's `libworldline.so` or the pinned library below. The script checks the library hash before calling native code. [Official pinned Worldline library](https://raw.githubusercontent.com/openutau/OpenUtau/build/0.1.539/runtimes/linux-x64/native/libworldline.so) The headless test exercises OpenUtau's actual Classic resampler through its native API.

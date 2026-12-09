@@ -55,6 +55,11 @@ class AnalysisConfig:
     drift_cents: float = 85.0
     instability_cents: float = 110.0
     abrupt_cents: float = 165.0
+    # Longest voiced consonant phase (voice bar, prevoicing, nasal murmur)
+    # searched before the vowel. Measured voiced /z/ and prevoiced /g d/ run
+    # 110-165 ms before the formant rise, so the window must exceed that plus
+    # the three-frame plateau check.
+    voiced_consonant_search_s: float = 0.30
 
 
 def family(alias: str) -> str:
@@ -447,6 +452,29 @@ def _onset_stop_bridge(features, onset_frame, vowel_frame, high_floor, burst, ho
     return onset_frame
 
 
+def _voice_bar_release(db, voiced, v_start, v_end, voice_reference, search_end):
+    """Return the frame where a voiced obstruent's low-level voice bar ends.
+
+    Prevoiced /g d b/, voiced /z/ and /dz/ carry periodic energy 10-20 dB under
+    the vowel for 80-170 ms (this corpus: 8-20 dB). A pitch tracker marks that bar as voiced, and for
+    back vowels (/o u/) the midband test cannot separate bar from vowel because
+    both are weak in 650-3500 Hz. The overall voice-band level separates them
+    for every vowel. Only a bar that lasts at least 40 ms counts, so the
+    20-30 ms level ramp at an ordinary vowel onset does not move the landmark.
+    """
+    low = db[v_start:search_end] < voice_reference - 7
+    bar = 0
+    while bar < len(low) and low[bar] and voiced[v_start + bar]:
+        bar += 1
+    if bar < 4:
+        return v_start
+    near = db[v_start + bar : search_end] >= voice_reference - 4
+    for i in range(len(near) - 2):
+        if near[i : i + 3].all():
+            return v_start + bar + i
+    return v_start
+
+
 def _timing(features, shape, duration, cfg):
     full_db = features["db"]
     db = features["db_voice"] if shape not in {"breath", "geminate"} else full_db
@@ -479,7 +507,8 @@ def _timing(features, shape, duration, cfg):
             mark_start = min(v_end - 1, v_start + round(0.11 / hop))
             mark_end = min(v_end, max(mark_start + 1, v_start + round(0.38 / hop)))
             typical_mid = float(np.percentile(db_mid[mark_start:mark_end], 50))
-            search_end = min(v_end, v_start + round((0.23 if shape.startswith("palatalized") else 0.17) / hop))
+            search_s = cfg.voiced_consonant_search_s + (0.06 if shape.startswith("palatalized") else 0.0)
+            search_end = min(v_end, v_start + round(search_s / hop))
             hits = _groups(
                 (db_mid[v_start:search_end] >= typical_mid - 7)
                 & (db[v_start:search_end] >= voice_reference - 10),
@@ -489,6 +518,8 @@ def _timing(features, shape, duration, cfg):
                 plausible = [g for g in hits if g[1] - g[0] >= 3]
                 if plausible:
                     vowel_frame = v_start + plausible[0][0]
+            if shape.split("_")[-1] in {"plosive", "affricate", "fricative"}:
+                vowel_frame = max(vowel_frame, _voice_bar_release(db, voiced, v_start, v_end, voice_reference, search_end))
         vowel = max(0.0, times[vowel_frame] - hop * 0.5)
         onset_frame = min(v_start, vowel_frame)
         if shape not in {"vowel", "moraic_nasal"}:

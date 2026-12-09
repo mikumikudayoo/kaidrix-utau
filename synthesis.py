@@ -515,6 +515,32 @@ def measure_note(
     }
 
 
+def fit_preutterance(preutter: float, overlap: float, prev_duration: float | None, gap: float) -> tuple[float, float]:
+    """OpenUtau's automatic preutterance fit (UPhoneme.ValidateOverlap, build 0.1.539).
+
+    Against an adjacent previous note, the consonant may take at most half of
+    that note (scaled preutterance and overlap) and preutterance at most 90%
+    of it. After a rest, preutterance is capped at the rest. The vowel stays on
+    the beat in every case: the resampler skips the front of the consonant.
+    """
+    if prev_duration is None:
+        return preutter, overlap
+    max_pre = preutter
+    adjacent = gap <= 0
+    if adjacent:
+        if preutter - overlap > prev_duration * 0.5:
+            max_pre = prev_duration * 0.5 / (preutter - overlap) * preutter
+    elif gap < preutter:
+        max_pre = gap
+    if preutter > max_pre:
+        ratio = max_pre / preutter
+        preutter, overlap = max_pre, overlap * ratio
+    if adjacent and preutter > prev_duration * 0.9:
+        delta = preutter - prev_duration * 0.9
+        preutter, overlap = preutter - delta, overlap - delta
+    return max(0.0, preutter), overlap
+
+
 def render_section(
     engine: Worldline, aliases: dict[str, Oto], notes: list[Note],
     source_analysis: dict[str, dict] | None = None,
@@ -531,19 +557,21 @@ def render_section(
         duration = ticks_to_ms(note.duration)
         pos = ticks_to_ms(note.position)
         rendered_preutter = timing.preutter * stretch
-        lead = max(rendered_preutter, 0.0)
-        if i:
-            prev = notes[i - 1]
-            # Preserve a useful part of short notes when the next onset overlaps.
-            gap = ticks_to_ms(note.position - prev.position - prev.duration)
-            lead = min(lead, max(0, gap) + ticks_to_ms(prev.duration) * 0.68)
-        overlap = max(0.0, min(timing.overlap * stretch, lead))
+        prev = notes[i - 1] if i else None
+        gap = ticks_to_ms(note.position - prev.position - prev.duration) if prev else 0.0
+        lead, overlap = fit_preutterance(rendered_preutter, timing.overlap * stretch,
+                                         ticks_to_ms(prev.duration) if prev else None, gap)
+        overlap = max(0.0, min(overlap, lead))
         skip = max(0.0, rendered_preutter - lead)
         next_timing = aliases[notes[i + 1].lyric] if i + 1 < len(notes) else None
         next_note = notes[i + 1] if next_timing else None
         adjacent = next_note is not None and next_note.position == note.position + note.duration
-        next_lead = min(max(next_timing.preutter * stretch, 0.0), duration * 0.68) if adjacent else 0.0
-        next_overlap = min(max(next_timing.overlap * stretch, 0.0), next_lead) if adjacent else 0.0
+        if adjacent:
+            next_lead, next_overlap = fit_preutterance(next_timing.preutter * stretch, next_timing.overlap * stretch,
+                                                       duration, 0.0)
+            next_overlap = max(0.0, min(next_overlap, next_lead))
+        else:
+            next_lead = next_overlap = 0.0
         fade_out = max(4.0, next_overlap) if adjacent else 12.0
         effective_duration = max(7.0, duration - next_lead + next_overlap)
         audio = engine.render(timing, note.tone, skip + lead + duration + 2, consonant_velocity=consonant_velocity)

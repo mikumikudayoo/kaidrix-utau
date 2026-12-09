@@ -29,7 +29,11 @@ class VoicebankTests(unittest.TestCase):
         self.assertEqual(normalize_alias("は\u309a"), "ぱ")
         self.assertEqual(normalize_alias("シャ"), "しゃ")
         self.assertEqual(normalize_alias("shi"), "し")
-        self.assertEqual(normalize_alias("si"), "すぃ")
+        self.assertEqual(normalize_alias("swi"), "すぃ")
+        self.assertEqual(normalize_alias("thi"), "てぃ")
+        # Ambiguous across Kunrei/IME and romaji UTAU lists: never guessed.
+        for ambiguous in ("si", "zi", "ti", "tu", "di", "du", "tyu", "dyu"):
+            self.assertEqual(normalize_alias(ambiguous), ambiguous)
         vowel = make_oto(sample("あ.wav", "あ", onset=0.28, vowel=0.28))
         plosive = make_oto(sample("か.wav", "か"))
         palatalized = make_oto(sample("きゃ.wav", "きゃ"))
@@ -56,7 +60,8 @@ class VoicebankTests(unittest.TestCase):
             aliases = validate_voicebank(bank)["aliases"]
             self.assertEqual(aliases["ぢ"], "じ.wav")
             self.assertEqual(aliases["づ"], "ず.wav")
-            self.assertEqual(aliases["di"], "じ.wav")
+            for ambiguous in ("di", "du", "ti", "tu", "si", "zi", "tyu", "dyu"):
+                self.assertNotIn(ambiguous, aliases)
             self.assertEqual(aliases["dhi"], "でぃ.wav")
             self.assertEqual(aliases["br"], "息.wav")
             self.assertEqual(aliases["い_alt2"], "take.wav")

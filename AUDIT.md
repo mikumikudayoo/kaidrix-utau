@@ -55,7 +55,7 @@ Scope: commit `55e03df`, every module, test and document in the repository. All 
 - In the synthetic fan case, noise reduction still lowers the fundamental by up to 0.44 dB. The guardrails measure total vowel RMS, not per-harmonic change. Whether 0.4 dB is audible was not tested.
 - DC removal needs a stationary noise window. A take without enough lead or tail silence keeps its offset and stays REVIEW.
 - Analysis (`audio_analysis.family`) and oto (`voicebank.phoneme_class`) classify ざ-row, を, ゐ/ゑ, ん and っ differently. Both stages use measured landmarks, so this changes only padding constants. I left it unchanged because retuning oto constants needs listening.
-- `si`, `zi`, `ti` and `tu` resolve to すぃ, ずぃ, てぃ and とぅ, as documented. A file named in Kunrei-shiki (`si.wav` for し) would therefore be mislabeled. A kana filename avoids this.
+- `si`, `zi`, `ti` and `tu` resolve to すぃ, ずぃ, てぃ and とぅ, as documented. A file named in Kunrei-shiki (`si.wav` for し) would therefore be mislabeled. A kana filename avoids this. (Superseded: these spellings, plus `di du tyu dyu`, are no longer aliases. See `CV_OTO_REFINEMENT.md`.)
 - The pitch path assumes a voice above about 145 Hz. A low-voice path exists and is tested at 113 Hz. Takes near C4 and B3 are in range.
 - The cache is never pruned. `bundle.py` archives still carry timestamps. They are private exports, not the installable bank.
 - No OpenUtau desktop run, no render of the real bank and no listening test were done in this audit.

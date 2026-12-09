@@ -16,19 +16,16 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from audio_analysis import analyze, plots
 from preservation import checksum, preserve, write_json
-from restoration import restore
-from voicebank import build_voicebank, validate_voicebank
+from restoration import BURST_LOOKBACK_S, RestoreConfig, restore
+from voicebank import build_voicebank, is_breath, normalize_alias, validate_voicebank
 
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_CONFIG = HERE / "config.json"
 UNVOICED_FAMILIES = {"breath", "geminate"}
 ZIP_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
-# Japanese voiceless stop VOT is usually below 80 ms; this window covers a burst
-# that precedes the detected onset by up to that interval plus one 24 ms frame.
-BURST_LOOKBACK_S = 0.12
 # Modules whose code determines cached analysis and restoration output.
-CACHED_MODULES = ("pipeline.py", "audio_analysis.py", "restoration.py")
+CACHED_MODULES = ("pipeline.py", "audio_analysis.py", "preservation.py", "restoration.py", "voicebank.py")
 
 
 def dependency_versions():
@@ -42,6 +39,8 @@ def dependency_versions():
 
 
 def classify(row, config, override):
+    if row.get("analysis_error"):
+        return "REVIEW", ["WAV could not be analyzed: " + row["analysis_error"]]
     if override and "status" in override:
         reason = override.get("reason", "").strip()
         if override["status"] not in {"PASS", "RESTORED", "REVIEW", "RETAKE"} or not reason:
@@ -49,8 +48,6 @@ def classify(row, config, override):
         return override["status"], [reason]
     if row.get("normalization_collision") or row.get("duplicate_pcm"):
         return "REVIEW", ["Filename normalization collision or identical PCM warrants label review"]
-    if row.get("analysis_error"):
-        return "REVIEW", ["WAV could not be analyzed: " + row["analysis_error"]]
     # A geminate (っ) sample is a closure. Silence is its expected content, so a
     # missing F0 or a low peak is not evidence of a failed take.
     unvoiced = row["breath"] or row.get("phoneme_family") in UNVOICED_FAMILIES
@@ -99,21 +96,41 @@ class ConfigurationError(ValueError):
     """An override or configuration error that must stop the build."""
 
 
-def _load_cache(measurements, processed):
-    """Return a cached row only when both files exist and agree; otherwise None.
+def _row_digest(row):
+    payload = json.dumps(row, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
+    return sha256(payload).hexdigest()
 
-    The cache is derived data. A torn write, manual edit or disk error is
-    recomputed from the preserved working copy instead of stopping the build.
-    """
-    if not (measurements.is_file() and processed.is_file()):
-        return None
+
+def _load_cache(measurements, processed):
+    """Treat incomplete or altered cache data as a miss."""
     try:
-        row = json.loads(measurements.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    if not isinstance(row, dict) or row.get("processed_sha256") != checksum(processed):
-        return None
-    return row
+        entry = json.loads(measurements.read_text(encoding="utf-8"))
+        row = entry["row"]
+        if entry["sha256"] == _row_digest(row) and row["processed_sha256"] == checksum(processed):
+            return row
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
+def _validate_restoration_config(options):
+    try:
+        config = RestoreConfig(**options)
+    except TypeError as error:
+        raise ConfigurationError(f"Invalid restoration settings: {error}") from error
+    if config.output_sample_rate != 44100:
+        raise ConfigurationError("OpenUtau voicebank output requires 44100 Hz")
+    for key, value in options.items():
+        default = getattr(RestoreConfig(), key)
+        if isinstance(default, bool):
+            valid = isinstance(value, bool)
+        else:
+            valid = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        if not valid:
+            raise ConfigurationError(f"Invalid value for restoration setting {key}")
+    if not isinstance(config.output_sample_rate, int):
+        raise ConfigurationError("output_sample_rate must be an integer")
+    return config
 
 
 def _analyze_and_restore(source, processed, filename, alias, config, override):
@@ -126,7 +143,7 @@ def _analyze_and_restore(source, processed, filename, alias, config, override):
         row[field] = value
     row["breath"] = bool(row.get("is_breath", row.get("breath", False)))
     restoration_config = config["restoration"] | override.get("restoration", {})
-    restoration = restore(source, processed, row, restoration_config)
+    restoration = restore(source, processed, row, _validate_restoration_config(restoration_config))
     row |= {**restoration, "restoration_applied": restoration["applied"]}
     row["processed_sha256"] = checksum(processed)
     return row
@@ -135,10 +152,18 @@ def _analyze_and_restore(source, processed, filename, alias, config, override):
 def process(task):
     item, root, config, signature = task
     filename = item["normalized_filename"]
-    alias = Path(filename).stem
+    alias = normalize_alias(Path(filename).stem)
     override = config["overrides"].get(filename, {})
     if override.get("sha256", item["sha256"]) != item["sha256"]:
         override = {}
+    if item.get("input_error"):
+        row = {
+            **item, "filename": filename, "alias": alias, "analysis_error": item["input_error"],
+            "breath": is_breath(alias), "flags": [], "artifacts": [], "actions": [],
+            "restoration_applied": False,
+        }
+        row["status"], row["reasons"] = classify(row, config, override)
+        return row, None
     key = sha256(json.dumps([signature, item["sha256"], filename, override], sort_keys=True).encode()).hexdigest()
     cache = root / "cache" / "audio" / key
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -147,26 +172,8 @@ def process(task):
     source = root / item["working"]
     row = _load_cache(measurements, processed)
     if row is None:
-        measurements.unlink(missing_ok=True)
-        try:
-            row = _analyze_and_restore(source, processed, filename, alias, config, override)
-        except ConfigurationError:
-            raise
-        except Exception as error:  # noqa: BLE001 - one unreadable take must not stop the bank
-            # Keep the failure visible and leave the take out of the bank. Nothing
-            # is cached, so the next build retries the analysis.
-            processed.unlink(missing_ok=True)
-            row = {
-                "analysis_error": f"{type(error).__name__}: {error}",
-                "breath": False, "flags": [], "artifacts": [], "actions": [],
-                "restoration_applied": False,
-            }
-            row |= item
-            row["filename"] = filename
-            row["alias"] = alias
-            row["status"], row["reasons"] = classify(row, config, override)
-            return row, None
-        write_json(measurements, row)
+        row = _analyze_and_restore(source, processed, filename, alias, config, override)
+        write_json(measurements, {"row": row, "sha256": _row_digest(row)})
     row |= item
     row["filename"] = filename
     row["alias"] = alias
@@ -227,6 +234,7 @@ def build(args):
     delivery = root / "deliverables"
     delivery.mkdir(parents=True, exist_ok=True)
     config = json.loads(args.config.read_text(encoding="utf-8"))
+    _validate_restoration_config(config["restoration"])
     manifest = preserve(args.source, root, args.inventory)
     if manifest["failures"]:
         raise ValueError(f"Acquisition or decoding incomplete. See {root / 'originals-manifest.json'}")

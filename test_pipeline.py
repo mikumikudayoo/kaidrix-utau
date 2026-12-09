@@ -10,11 +10,11 @@ import wave
 
 import numpy as np
 
-from pipeline import DEFAULT_CONFIG, build, classify
+from pipeline import ConfigurationError, DEFAULT_CONFIG, build, classify
 from reports import report
 from seal import seal
 import synthetic_voice as sv
-from synthesis import FRQ_HEADER, HOP, frequency_path, pitched_wavs, read_oto
+from synthesis import FRQ_HEADER, HOP, frequency_amplitude, frequency_path, pitched_wavs, read_audio, read_oto
 
 
 CONFIG = json.loads(DEFAULT_CONFIG.read_text(encoding="utf-8"))
@@ -118,7 +118,8 @@ class BuildTests(unittest.TestCase):
 
         report(first_root)
         quality = (first_root / "deliverables" / "quality-report.md").read_text(encoding="utf-8")
-        self.assertIn("Analysis failed for 1 recordings", quality)
+        self.assertIn("Analysis failed for 1 and those takes are excluded", quality)
+        self.assertIn("え.wav | REVIEW | Excluded", quality)
 
         second_root = Path(self.temp.name) / "second"
         self.run_build(second_root)
@@ -147,19 +148,84 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(measured.get("status"), after[name].get("status"), name)
             self.assertEqual(measured.get("processed_sha256"), after[name].get("processed_sha256"), name)
 
+    def test_corrupt_riff_and_truncated_pcm_are_retained_but_excluded(self):
+        base = Path(self.temp.name) / "malformed"
+        source = base / "source"
+        source.mkdir(parents=True)
+        shutil.copyfile(self.source / "あ.wav", source / "あ.wav")
+        (source / "え.wav").write_bytes(b"unknown wav header")
+        (source / "お.wav").write_bytes((self.source / "お.wav").read_bytes()[:-192])
+        fmt_chunk = (self.source / "あ.wav").read_bytes()[8:36]
+        (source / "い.wav").write_bytes(b"RIFF" + len(fmt_chunk).to_bytes(4, "little") + fmt_chunk)
+        build(argparse.Namespace(source=source, root=base, inventory=None, config=self.config,
+                                 jobs=1, skip_plots=True))
+        delivery = base / "deliverables"
+        rows = {r["filename"]: r for r in json.loads((delivery / "sample-analysis.json").read_text())}
+        self.assertTrue(rows["あ.wav"]["included"])
+        for filename in ("い.wav", "え.wav", "お.wav"):
+            self.assertEqual("REVIEW", rows[filename]["status"])
+            self.assertFalse(rows[filename]["included"])
+            self.assertTrue(rows[filename]["analysis_error"])
+            self.assertEqual((source / filename).read_bytes(), (base / rows[filename]["original"]).read_bytes())
+
+    def test_valid_json_with_incomplete_cache_row_is_recomputed(self):
+        root = Path(self.temp.name) / "incomplete-cache"
+        before = self.run_build(root)
+        entry = next((root / "cache" / "audio").glob("*/analysis.json"))
+        data = json.loads(entry.read_text(encoding="utf-8"))
+        del data["row"]["breath"]
+        entry.write_text(json.dumps(data), encoding="utf-8")
+        after = self.run_build(root)
+        self.assertEqual(before, after)
+        self.assertIn("breath", json.loads(entry.read_text())["row"])
+
+    def test_wrong_restoration_settings_are_build_errors(self):
+        root = Path(self.temp.name) / "invalid-config"
+        root.mkdir()
+        for settings in ({"unknown_option": False}, {"min_snr_db": "12"}, {"output_sample_rate": 32000}):
+            with self.subTest(settings=settings):
+                config = root / "invalid-config.json"
+                config.write_text(json.dumps(CONFIG | {"restoration": settings}))
+                with self.assertRaises(ConfigurationError):
+                    build(argparse.Namespace(source=self.source, root=root, inventory=None, config=config,
+                                             jobs=1, skip_plots=True))
+
+    def test_compatibility_alias_is_normalized_before_timing_and_pitch(self):
+        root = Path(self.temp.name) / "compatibility"
+        source = root / "source"
+        source.mkdir(parents=True)
+        shutil.copyfile(self.source / "あ.wav", source / "ｶﾞ.wav")
+        build(argparse.Namespace(source=source, root=root, inventory=None, config=self.config,
+                                 jobs=1, skip_plots=True))
+        delivery = root / "deliverables"
+        row = json.loads((delivery / "sample-analysis.json").read_text())[0]
+        self.assertEqual("ｶﾞ.wav", row["filename"])
+        self.assertEqual("が", row["alias"])
+        self.assertEqual("plosive", row["phoneme_family"])
+        self.assertIn("ｶﾞ.wav=が,", (delivery / "Kaidrix" / "oto.ini").read_text())
+
     def test_seal_accepts_frequency_files_for_pitched_wavs_only(self):
         root = Path(self.temp.name) / "seal"
         self.run_build(root)
         bank = root / "deliverables" / "Kaidrix"
         pitched = pitched_wavs(read_oto(bank))
         self.assertNotIn(bank / "っ.wav", {p.resolve() for p in pitched} | pitched)
-        frame = np.array([[247.0, 100.0]], dtype="<f8").tobytes()
+        def fixture(wav, amplitude_delta=0):
+            amplitude = frequency_amplitude(read_audio(wav)) + amplitude_delta
+            frames = np.column_stack((np.full(len(amplitude), 247.0), amplitude)).astype("<f8")
+            return FRQ_HEADER.pack(b"FREQ0003", HOP, 247.0, bytes(16), len(frames)) + frames.tobytes()
+
         for wav in pitched:
-            frequency_path(wav).write_bytes(FRQ_HEADER.pack(b"FREQ0003", HOP, 247.0, bytes(16), 1) + frame)
-        seal(root)  # previously failed whenever っ.wav was present
+            frequency_path(wav).write_bytes(fixture(wav))
+        seal(root)
         extra = frequency_path(bank / "っ.wav")
-        extra.write_bytes(FRQ_HEADER.pack(b"FREQ0003", HOP, 247.0, bytes(16), 1) + frame)
+        extra.write_bytes(fixture(bank / "っ.wav"))
         with self.assertRaisesRegex(ValueError, "unexpected"):
+            seal(root)
+        extra.unlink()
+        wav = next(iter(pitched))
+        frequency_path(wav).write_bytes(fixture(wav, amplitude_delta=100))
+        with self.assertRaisesRegex(ValueError, "frame count or amplitude"):
             seal(root)
 
 

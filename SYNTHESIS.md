@@ -31,3 +31,20 @@ python synthesis.py \
 The optional original-bank directory uses untouched WAV contents with a matching oto. Omit this argument for processed-bank-only tests. The optional analysis JSON adds frequency cross-checks. Add `--refresh-frequency` to rebuild all FRQ files after changing frequency-analysis settings. The measured outputs and per-note diagnostics are in `render-report.json`.
 
 The native round-trip fixture can be reproduced with `KAIDRIX_TEST_WORLDLINE=./libworldline.so python -m unittest test_synthesis -v` from the tools directory.
+
+## Compare pipeline builds
+
+Build each revision into its own private directory and generate its frequency data. Use the matched test runner to render the same notes through each revision’s bank.
+
+```bash
+python synthesis_audit.py \
+  --bank original=/private/original/deliverables/Kaidrix \
+  --bank audited=/private/audited/deliverables/Kaidrix \
+  --bank final=/private/final/deliverables/Kaidrix \
+  --worldline ./libworldline.so \
+  --output /private/comparison
+```
+
+The runner uses the same note positions, pitches, lengths, and 100% note volume across builds. It sets Worldline’s peak compensation to zero, then applies one shared export gain to all clips. The common score tests all shared aliases and includes sustained vowels, consonant transitions, rapid notes, a melody and a short A/B excerpt. Aliases found in only one build get a separate coverage clip.
+
+Use `comparison-score.ustx` in OpenUtau with the desired bank installed. The matching WAVs and `synthesis-comparison.json` record the headless comparison. The onset, pitch, low-band energy and waveform-step measures help identify places to audition. Confirmation of pronunciation, consonant audibility and metallic artifacts requires listening.

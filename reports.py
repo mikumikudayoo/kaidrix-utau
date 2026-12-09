@@ -25,15 +25,16 @@ def fmt(value, unit=""):
 
 def samples_table(rows):
     lines = [
-        "| Recording | Result | Note | F0 (Hz) | SNR (dB) | Voicing (s) | Findings |",
-        "| --- | --- | --- | ---: | ---: | ---: | --- |",
+        "| Recording | Result | Bank inclusion | Note | F0 (Hz) | SNR (dB) | Voicing (s) | Findings |",
+        "| --- | --- | --- | --- | ---: | ---: | ---: | --- |",
     ]
     for row in rows:
         findings = ", ".join(row["reasons"]) or "—"
         if row.get("diagnostic"):
             findings += f" · [Plot]({row['diagnostic']})"
         lines.append(
-            f"| {row['source_filename']} | {row['status']} | {row.get('closest_note') or '—'} | "
+            f"| {row['source_filename']} | {row['status']} | {'Included' if row.get('included') else 'Excluded'} | "
+            f"{row.get('closest_note') or '—'} | "
             f"{fmt(row.get('median_f0_hz'))} | {fmt(row.get('snr_db'))} | "
             f"{fmt(row.get('voiced_duration_s'))} | {findings} |"
         )
@@ -109,16 +110,19 @@ def report(root):
         )
     editorial_path = delivery / "manual-assessment.md"
     editorial = editorial_path.read_text(encoding="utf-8").strip() if editorial_path.exists() else ""
-    speech = [row for row in rows if not row["breath"]]
-    breaths = [row for row in rows if row["breath"]]
+    speech = [row for row in rows if not row.get("breath")
+              and row.get("phoneme_family") != "geminate" and not row.get("analysis_error")]
+    breaths = [row for row in rows if row.get("breath")]
     review = [row for row in rows if row["status"] == "REVIEW"]
     retakes = [row for row in rows if row["status"] == "RETAKE"]
-    intervention = [row for row in rows if row["restoration_applied"]]
-    actions = Counter(action for row in rows for action in row["actions"])
+    intervention = [row for row in rows if row.get("restoration_applied")]
+    failed = [row for row in rows if row.get("analysis_error")]
+    actions = Counter(action for row in rows for action in row.get("actions", []))
     notes = Counter(row.get("closest_note") for row in speech if row.get("closest_note"))
     flags = Counter(flag for row in rows for flag in row.get("flags", []))
-    form = Counter((row.get("sample_rate_hz"), row.get("channel_count"), row.get("bit_depth")) for row in rows)
-    main_vowel = next(row for row in rows if row["alias"] == "あ")
+    form = Counter((row["sample_rate_hz"], row["channel_count"], row["bit_depth"])
+                   for row in rows if "sample_rate_hz" in row)
+    main_vowel = next((row for row in rows if row["alias"] == "あ" and not row.get("analysis_error")), None)
     counts = " · ".join(f"{summary['statuses'].get(status, 0)} {status}" for status in ("PASS", "RESTORED", "REVIEW", "RETAKE"))
     form_descriptions = " · ".join(f"{count} at {rate} Hz, {channels} channel(s), {bits}-bit" for (rate, channels, bits), count in form.items())
     flag_descriptions = ", ".join(f"{name.replace('_', ' ')} ({count})" for name, count in flags.most_common())
@@ -133,11 +137,26 @@ def report(root):
         and row.get("restoration_candidate_snr_delta_db") is not None
     ]
     clipping = sum(row.get("clipping_count", 0) > 0 for row in rows)
+    if main_vowel is None:
+        vowel_sentence = "No analyzed あ recording is available."
+    else:
+        vowel_sentence = (
+            f"For あ.wav, the new measurements were {fmt(main_vowel.get('duration_s'), ' s')} total, "
+            f"{fmt(main_vowel.get('voiced_duration_s'), ' s')} voiced, {fmt(main_vowel.get('median_f0_hz'), ' Hz')} "
+            f"({main_vowel.get('closest_note') or 'undetermined'}), {fmt(main_vowel.get('cents_from_c4'), ' cents')} "
+            f"from C4, and {fmt(main_vowel.get('snr_db'), ' dB')} estimated separation."
+        )
+    failure_sentence = (
+        f" Analysis failed for {len(failed)} and those takes are excluded. The filenames are "
+        + ", ".join(row["source_filename"] for row in failed) + "."
+        if failed else ""
+    )
+    review_included = sum(bool(row.get("included")) for row in review)
     report_text = f"""# Kaidrix voicebank quality report
 
-Kaidrix supplied the recordings and confirmed permission for this private voicebank. The Drive inventory contained {len(rows)} WAV files. All were downloaded and measured. The original bytes are kept in a read-only, SHA-256-addressed archive with a filename manifest. Separate NFC working copies preserve the mapping to the original Drive spellings for {normalized_count} filenames that changed during normalization. The inventory found {len(manifest['normalization_collisions'])} normalization collisions and {len(manifest['duplicate_pcm_groups'])} groups with identical decoded PCM.
+Kaidrix supplied the recordings and confirmed permission for this private voicebank. The Drive inventory contained {len(rows)} WAV files. All were downloaded and {'measured' if not failed else f'{len(rows) - len(failed)} were measured'}. The original bytes are kept in a read-only, SHA-256-addressed archive with a filename manifest. Separate NFC working copies preserve the mapping to the original Drive spellings for {normalized_count} filenames that changed during normalization. The inventory found {len(manifest['normalization_collisions'])} normalization collisions and {len(manifest['duplicate_pcm_groups'])} groups with identical decoded PCM.
 
-**Recording classifications** · {counts}
+**Recording classifications** · {counts}{failure_sentence}
 
 ## Audio and pitch
 
@@ -155,7 +174,7 @@ Kaidrix supplied the recordings and confirmed permission for this private voiceb
 | Voiced duration | {describe(speech, 'voiced_duration_s', ' s')} |
 | Source recordings labeled as breath | {', '.join(row['source_filename'] for row in breaths) or 'None'} |
 
-The nearest recorded notes were {pitch_counts or 'undetermined'}. For あ.wav, the new measurements were {fmt(main_vowel.get('duration_s'), ' s')} total, {fmt(main_vowel.get('voiced_duration_s'), ' s')} voiced, {fmt(main_vowel.get('median_f0_hz'), ' Hz')} ({main_vowel.get('closest_note') or 'undetermined'}), {fmt(main_vowel.get('cents_from_c4'), ' cents')} from C4, and {fmt(main_vowel.get('snr_db'), ' dB')} estimated separation. Trackers operate on gated voiced frames and report pitch drift, discontinuities, and disagreement independently. The intended breath is evaluated separately from pitched syllables. All recordings retain their source pitch.
+The nearest recorded notes were {pitch_counts or 'undetermined'}. {vowel_sentence} Trackers operate on gated voiced frames and report pitch drift, discontinuities, and disagreement independently. The intended breath is evaluated separately from pitched syllables. All recordings retain their source pitch.
 
 The source diagnostics raised these detector flags, which may overlap across recordings. {flag_descriptions or 'None'}. Spectral and waveform detectors identify candidate events. A candidate chirp, tap, or rub may also be part of speech or a benign recording sound. Filename-based pronunciation assignments remain provisional pending Japanese listening review.
 
@@ -169,7 +188,7 @@ Stationary suppression uses a low-energy background profile with a separate chec
 
 The bank uses one Japanese CV pitch set with {summary['validation']['oto_count']} aliases. It covers {len(coverage['essential_supported'])} of {len(coverage['essential_definitions'])} declared modern core forms, with {len(coverage['essential_recorded'])} direct recordings and these pronunciation equivalents · {equivalent_aliases or 'none'}. Among the {len(coverage['optional_definitions'])} optional comparison forms, {len(coverage['optional_recorded'])} have recordings. Optional forms outside this bank are {missing_optional}. The build identified {len(coverage['alias_conflicts'])} alias conflicts and {len(coverage['unmapped_recordings'])} unmapped recordings.
 
-Timing follows each recording’s measured attack, vowel onset, sustain, and release. The bank keeps usable REVIEW entries available. [Alias map](alias-map.json) · [Installation and phoneme list](Kaidrix/README.md)
+Timing follows each recording’s measured attack, vowel onset, sustain, and release. Of {len(review)} REVIEW entries, {review_included} are included and {len(review) - review_included} are excluded. The table records the disposition for each take. [Alias map](alias-map.json) · [Installation and phoneme list](Kaidrix/README.md)
 
 {acoustic_screen}
 
@@ -197,14 +216,14 @@ The per-sample [CSV](sample-analysis.csv) and [JSON](sample-analysis.json) inclu
             f"## {row['source_filename']}", "",
             f"**Severity** · High. {reason}. "
             f"Peak {fmt(row.get('peak_dbfs'), ' dBFS')}. "
-            + ("" if row["breath"] else f"Voiced duration {fmt(row.get('voiced_duration_s'), ' s')}. ")
+            + ("" if row.get("breath") else f"Voiced duration {fmt(row.get('voiced_duration_s'), ' s')}. ")
             + f"Clipped samples {row.get('clipping_count', 0)}.",
             "",
             (
                 "Record a natural, audible inhale in RecStar. Keep the phone still with the fan off "
                 "and leave about half a second of quiet on each side. Keep your throat relaxed so the "
                 "breath has no sung pitch. Save the new take under the same filename."
-                if row["breath"] else
+                if row.get("breath") else
                 f"Record **{row['alias']}** in RecStar. Hold the phone still with the fan off. "
                 "Leave about half a second of quiet before speaking or singing. Use a comfortable note near C4, "
                 "sustain the vowel for about one to two seconds, then release naturally and leave half a second of quiet."

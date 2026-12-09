@@ -12,16 +12,20 @@ import os
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from audio_analysis import analyze, plots
 from preservation import checksum, preserve, write_json
-from restoration import restore
-from voicebank import build_voicebank, validate_voicebank
+from restoration import BURST_LOOKBACK_S, RestoreConfig, restore
+from voicebank import build_voicebank, is_breath, normalize_alias, validate_voicebank
 
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_CONFIG = HERE / "config.json"
+UNVOICED_FAMILIES = {"breath", "geminate"}
+ZIP_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
+# Modules whose code determines cached analysis and restoration output.
+CACHED_MODULES = ("pipeline.py", "audio_analysis.py", "preservation.py", "restoration.py", "voicebank.py")
 
 
 def dependency_versions():
@@ -35,6 +39,8 @@ def dependency_versions():
 
 
 def classify(row, config, override):
+    if row.get("analysis_error"):
+        return "REVIEW", ["WAV could not be analyzed: " + row["analysis_error"]]
     if override and "status" in override:
         reason = override.get("reason", "").strip()
         if override["status"] not in {"PASS", "RESTORED", "REVIEW", "RETAKE"} or not reason:
@@ -42,15 +48,21 @@ def classify(row, config, override):
         return override["status"], [reason]
     if row.get("normalization_collision") or row.get("duplicate_pcm"):
         return "REVIEW", ["Filename normalization collision or identical PCM warrants label review"]
-    if row.get("analysis_error"):
-        return "REVIEW", ["WAV could not be analyzed"]
-    if not row["breath"] and not row.get("median_f0_hz"):
+    # A geminate (っ) sample is a closure. Silence is its expected content, so a
+    # missing F0 or a low peak is not evidence of a failed take.
+    unvoiced = row["breath"] or row.get("phoneme_family") in UNVOICED_FAMILIES
+    if not unvoiced and not row.get("median_f0_hz"):
         if row.get("peak_dbfs", -160) <= -48:
             return "RETAKE", ["No detected voiced vowel and recording peak at or below −48 dBFS"]
         return "REVIEW", ["Pitch tracker found no reliable sustained voiced region"]
+    corrected = set()
+    if row.get("restoration_dc_removed"):
+        # The bank copy no longer carries the offset that the source analysis measured.
+        corrected.add("dc_offset")
     flags = [
         flag for flag in row.get("flags", [])
-        if not any(flag.startswith(prefix) for prefix in config["informational_flag_prefixes"])
+        if flag not in corrected
+        and not any(flag.startswith(prefix) for prefix in config["informational_flag_prefixes"])
     ]
     reasons = [flag.replace("_", " ") for flag in flags]
     consonant_onset = row.get("consonant_onset_s")
@@ -61,6 +73,15 @@ def classify(row, config, override):
             event_end = artifact.get("end_s")
             if event_start is not None and event_end is not None and event_end > consonant_onset and event_start < useful_end:
                 reasons.append(artifact["kind"].replace("_", " ") + " inside useful audio")
+    family = (row.get("phoneme_family") or "").removeprefix("palatalized_")
+    if consonant_onset is not None and family in {"plosive", "affricate"}:
+        # A release burst separated from voicing by a quiet gap is detected as a
+        # tap just before the onset; the oto would then start after the burst.
+        for artifact in row.get("artifacts", []):
+            if (artifact.get("kind") == "possible_handling_or_tap"
+                    and consonant_onset - BURST_LOOKBACK_S <= artifact.get("end_s", -1) <= consonant_onset + 0.01):
+                reasons.append("Transient just before the onset may be the consonant burst")
+                break
     if row.get("clipping_count", 0):
         reasons.append("Source includes clipped samples")
     pitch_span = row.get("pitch_p90_p10_cents")
@@ -71,37 +92,88 @@ def classify(row, config, override):
     return ("RESTORED" if row["restoration_applied"] else "PASS"), []
 
 
+class ConfigurationError(ValueError):
+    """An override or configuration error that must stop the build."""
+
+
+def _row_digest(row):
+    payload = json.dumps(row, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
+    return sha256(payload).hexdigest()
+
+
+def _load_cache(measurements, processed):
+    """Treat incomplete or altered cache data as a miss."""
+    try:
+        entry = json.loads(measurements.read_text(encoding="utf-8"))
+        row = entry["row"]
+        if entry["sha256"] == _row_digest(row) and row["processed_sha256"] == checksum(processed):
+            return row
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
+def _validate_restoration_config(options):
+    try:
+        config = RestoreConfig(**options)
+    except TypeError as error:
+        raise ConfigurationError(f"Invalid restoration settings: {error}") from error
+    if config.output_sample_rate != 44100:
+        raise ConfigurationError("OpenUtau voicebank output requires 44100 Hz")
+    for key, value in options.items():
+        default = getattr(RestoreConfig(), key)
+        if isinstance(default, bool):
+            valid = isinstance(value, bool)
+        else:
+            valid = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        if not valid:
+            raise ConfigurationError(f"Invalid value for restoration setting {key}")
+    if not isinstance(config.output_sample_rate, int):
+        raise ConfigurationError("output_sample_rate must be an integer")
+    return config
+
+
+def _analyze_and_restore(source, processed, filename, alias, config, override):
+    row = analyze(source, alias)
+    for field, value in override.get("timing", {}).items():
+        if field not in {"consonant_onset_s", "vowel_onset_s", "stable_start_s", "stable_end_s", "useful_end_s"}:
+            raise ConfigurationError(f"Unknown timing override {field}")
+        if not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= row["duration_s"]:
+            raise ConfigurationError(f"Invalid {field} override for {filename}")
+        row[field] = value
+    row["breath"] = bool(row.get("is_breath", row.get("breath", False)))
+    restoration_config = config["restoration"] | override.get("restoration", {})
+    restoration = restore(source, processed, row, _validate_restoration_config(restoration_config))
+    row |= {**restoration, "restoration_applied": restoration["applied"]}
+    row["processed_sha256"] = checksum(processed)
+    return row
+
+
 def process(task):
     item, root, config, signature = task
     filename = item["normalized_filename"]
-    alias = Path(filename).stem
+    alias = normalize_alias(Path(filename).stem)
     override = config["overrides"].get(filename, {})
     if override.get("sha256", item["sha256"]) != item["sha256"]:
         override = {}
+    if item.get("input_error"):
+        row = {
+            **item, "filename": filename, "alias": alias, "analysis_error": item["input_error"],
+            "breath": is_breath(alias), "flags": [], "artifacts": [], "actions": [],
+            "restoration_applied": False,
+        }
+        row["status"], row["reasons"] = classify(row, config, override)
+        return row, None
     key = sha256(json.dumps([signature, item["sha256"], filename, override], sort_keys=True).encode()).hexdigest()
     cache = root / "cache" / "audio" / key
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     measurements = cache / "analysis.json"
     processed = cache / filename
     source = root / item["working"]
-    if measurements.is_file() and processed.is_file():
-        row = json.loads(measurements.read_text(encoding="utf-8"))
-        if row.get("processed_sha256") != checksum(processed):
-            raise ValueError(f"Processed cache checksum mismatch for {filename}")
-    else:
-        row = analyze(source, alias)
-        for field, value in override.get("timing", {}).items():
-            if field not in {"consonant_onset_s", "vowel_onset_s", "stable_start_s", "stable_end_s", "useful_end_s"}:
-                raise ValueError(f"Unknown timing override {field}")
-            if not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= row["duration_s"]:
-                raise ValueError(f"Invalid {field} override for {filename}")
-            row[field] = value
-        row["breath"] = bool(row.get("is_breath", row.get("breath", False)))
-        restoration_config = config["restoration"] | override.get("restoration", {})
-        restoration = restore(source, processed, row, restoration_config)
-        row |= {**restoration, "restoration_applied": restoration["applied"]}
-        row["processed_sha256"] = checksum(processed)
-        write_json(measurements, row)
+    row = _load_cache(measurements, processed)
+    if row is None:
+        row = _analyze_and_restore(source, processed, filename, alias, config, override)
+        write_json(measurements, {"row": row, "sha256": _row_digest(row)})
     row |= item
     row["filename"] = filename
     row["alias"] = alias
@@ -136,7 +208,12 @@ def package(bank, archive):
     with ZipFile(archive, "w", ZIP_DEFLATED, compresslevel=6) as zip_file:
         for entry in sorted(bank.rglob("*")):
             if entry.is_file():
-                zip_file.write(entry, f"Kaidrix/{entry.relative_to(bank).as_posix()}")
+                # Fixed timestamps and permissions make the archive a function of
+                # the bank contents, so identical builds have identical SHA-256.
+                info = ZipInfo(f"Kaidrix/{entry.relative_to(bank).as_posix()}", date_time=ZIP_TIMESTAMP)
+                info.compress_type = ZIP_DEFLATED
+                info.external_attr = 0o644 << 16
+                zip_file.writestr(info, entry.read_bytes(), compresslevel=6)
     with TemporaryDirectory() as temporary:
         with ZipFile(archive) as zip_file:
             if zip_file.testzip() is not None:
@@ -157,6 +234,7 @@ def build(args):
     delivery = root / "deliverables"
     delivery.mkdir(parents=True, exist_ok=True)
     config = json.loads(args.config.read_text(encoding="utf-8"))
+    _validate_restoration_config(config["restoration"])
     manifest = preserve(args.source, root, args.inventory)
     if manifest["failures"]:
         raise ValueError(f"Acquisition or decoding incomplete. See {root / 'originals-manifest.json'}")
@@ -167,7 +245,7 @@ def build(args):
         raise ValueError(f"Overrides refer to absent WAVs: {sorted(unknown_overrides)}")
     versions = dependency_versions()
     signature = {
-        "modules": [checksum(HERE / name) for name in ("pipeline.py", "audio_analysis.py", "restoration.py")],
+        "modules": [checksum(HERE / name) for name in CACHED_MODULES],
         "dependencies": versions,
         "restoration": config["restoration"],
     }
@@ -187,11 +265,11 @@ def build(args):
         figure_tasks = []
         for index, (row, processed) in enumerate(results, 1):
             filename = row["filename"]
-            if row["status"] in {"REVIEW", "RETAKE"} or row.get("flags"):
+            if (row["status"] in {"REVIEW", "RETAKE"} or row.get("flags")) and processed is not None:
                 figure = figures / f"{index:03d}-{Path(filename).stem}.png"
                 figure_tasks.append((root / row["working"], row, figure))
                 row["diagnostic"] = f"diagnostics/{figure.name}"
-            if row["normalization_collision"]:
+            if row["normalization_collision"] or processed is None:
                 row["included"] = False
                 continue
             row["included"] = row["status"] != "RETAKE"

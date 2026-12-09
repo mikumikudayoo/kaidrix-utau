@@ -15,6 +15,9 @@ from scipy import fft, ndimage, signal
 from scipy.io import wavfile
 
 
+BURST_LOOKBACK_S = 0.12
+
+
 @dataclass(frozen=True)
 class RestoreConfig:
     denoise: bool = True
@@ -69,8 +72,22 @@ def _bounded_time(row, key, duration):
     return None if value is None or not math.isfinite(value) else min(duration, max(0, value))
 
 
-def _windows(row, duration, minimum):
-    onset = _bounded_time(row, "consonant_onset_s", duration)
+def _protected_onset(row, onset):
+    family = (row.get("phoneme_family") or "").removeprefix("palatalized_")
+    if onset is None or family not in {"plosive", "affricate"}:
+        return onset
+    # An isolated release burst can be labeled as a tap when weak aspiration
+    # separates it from the vowel. Keep it and its lead-in in the dry signal.
+    protected = onset
+    for artifact in row.get("artifacts") or []:
+        start, end = artifact.get("start_s"), artifact.get("end_s")
+        if (artifact.get("kind") == "possible_handling_or_tap" and start is not None and end is not None
+                and 0 <= start < end and onset - BURST_LOOKBACK_S <= end <= onset + 0.01):
+            protected = min(protected, start)
+    return protected
+
+
+def _windows(row, duration, minimum, onset):
     end = _bounded_time(row, "speech_end_s", duration)
     if onset is not None and end is not None and end <= onset:
         return []
@@ -153,6 +170,12 @@ def _reduce_noise(x, sr, interval, vowel_onset, onset, release_start, speech_end
         useful_frequency = _smoothstep((frequencies - 10) / 24)
         useful_frequency *= _smoothstep((1.35 * low_band_hz - frequencies) / (0.55 * low_band_hz))
     gain = 1 - (1 - gain) * useful_frequency[:, None]
+    # The frequency smoothing above spreads the attenuation of noise bins onto
+    # adjacent harmonic peaks. Taking the largest gain within one bin on either
+    # side keeps a resolved harmonic at its own gain. On the fan-noise fixtures this
+    # cut the largest harmonic deviation from the clean vowel by about a third
+    # while the noise-reduction error changed by 0.1 to 1.0 dB (see AUDIT.md).
+    gain = ndimage.maximum_filter1d(gain, size=3, axis=0)
     _, wet = signal.istft(spectrum * gain, sr, nperseg=size, noverlap=size - hop)
 
     # Blend in the time domain so window leakage cannot modify protected articulation.
@@ -237,6 +260,7 @@ def restore(source, destination, row, config=None):
     x = _audio(original)
     duration = len(x) / sr
     onset = _bounded_time(row, "consonant_onset_s", duration)
+    protected_onset = _protected_onset(row, onset)
     vowel = _bounded_time(row, "vowel_onset_s", duration)
     stable_start = _bounded_time(row, "stable_start_s", duration)
     stable_end = _bounded_time(row, "stable_end_s", duration)
@@ -262,7 +286,7 @@ def restore(source, destination, row, config=None):
     changes = []
     low_band_hz = None
     if not breath:
-        windows = _windows(row, duration, cfg.min_profile_s)
+        windows = _windows(row, duration, cfg.min_profile_s, protected_onset)
         interval = _choose_profile(x, sr, windows, cfg.min_profile_s)
         f0 = row.get("median_f0_hz", row.get("f0_median_hz"))
         if interval is None and windows and cfg.denoise and cfg.low_band_fallback and f0 and f0 >= 180:
@@ -292,7 +316,7 @@ def restore(source, destination, row, config=None):
                     snr = _db(_rms(y[stable])) - _db(_rms(y[evaluation]))
                     state = "outside conservative SNR range"
                     if cfg.min_snr_db <= snr <= cfg.max_snr_db:
-                        wet = _reduce_noise(y, sr, interval, vowel, onset, release_start or useful_end,
+                        wet = _reduce_noise(y, sr, interval, vowel, protected_onset, release_start or useful_end,
                                             speech_end, cfg, low_band_hz)
                         noise_gain = _db(_rms(y[evaluation])) - _db(_rms(wet[evaluation]))
                         vowel_loss = _db(_rms(y[stable])) - _db(_rms(wet[stable]))
@@ -307,7 +331,7 @@ def restore(source, destination, row, config=None):
                             actions.append("stationary noise reduction" if low_band_hz is None
                                            else "low-frequency noise reduction")
         if cfg.attenuate_external_artifacts:
-            changes = _attenuate_artifacts(y, sr, row, onset, speech_end)
+            changes = _attenuate_artifacts(y, sr, row, protected_onset, speech_end)
             if changes:
                 actions.append("external transient attenuation")
         if cfg.level_quiet_samples and enough_vowel and evaluation is not None:
@@ -349,6 +373,7 @@ def restore(source, destination, row, config=None):
         "restoration_profile_start_s": interval[0] if interval else None,
         "restoration_profile_end_s": interval[1] if interval else None,
         "restoration_profile_low_band_hz": low_band_hz,
+        "restoration_protected_onset_s": protected_onset,
         "restoration_gain_db": gain_db,
         "restoration_artifacts_attenuated": changes,
     }

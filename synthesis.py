@@ -19,6 +19,8 @@ import yaml
 from scipy.io import wavfile
 from scipy.signal import butter, resample_poly, sosfiltfilt
 
+from voicebank import is_breath
+
 ENGINE_TAG = "build/0.1.539"
 ENGINE_URL = (
     "https://raw.githubusercontent.com/openutau/OpenUtau/"
@@ -29,7 +31,7 @@ RATE = 44100
 HOP = 256
 TEMPO = 112
 TICKS_PER_BEAT = 480
-UNPITCHED = {"息", "br", "breath", "っ"}
+UNPITCHED = {"息", "br", "breath", "っ", "cl"}
 SILENCE_FLOOR = 1e-10
 FRQ_HEADER = struct.Struct("<8sid16si")
 PROBE_DURATION_MS = 160
@@ -120,8 +122,8 @@ def primary_aliases(aliases: dict[str, Oto]) -> list[str]:
 
 
 @lru_cache(maxsize=192)
-def decode(path: Path, size: int, modified_ns: int) -> np.ndarray:
-    # Size and modification time invalidate the in-process cache upon replacement.
+def decode(path: Path, size: int, modified_ns: int, changed_ns: int, inode: int) -> np.ndarray:
+    # The stat fields invalidate cached PCM when a replacement preserves its mtime.
     rate, raw = wavfile.read(path)
     if raw.ndim > 1:
         raw = raw[:, 0]  # OpenUtau's ToMono(1, 0)
@@ -141,7 +143,7 @@ def decode(path: Path, size: int, modified_ns: int) -> np.ndarray:
 
 def read_audio(path: Path) -> np.ndarray:
     stat = path.stat()
-    return decode(path, stat.st_size, stat.st_mtime_ns)
+    return decode(path, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)
 
 
 @lru_cache(maxsize=32)
@@ -151,6 +153,20 @@ def pitch_filter(cutoff: int) -> np.ndarray:
 
 def frequency_path(wav: Path) -> Path:
     return wav.with_name(f"{wav.stem}_{wav.suffix[1:]}.frq")
+
+
+def is_unpitched(alias: str) -> bool:
+    """Breaths and the geminate closure have no F0 to analyze or render."""
+    base = re.sub(r"_alt\d+$", "", alias)
+    return base in UNPITCHED or is_breath(base)
+
+
+def pitched_wavs(aliases: dict[str, "Oto"]) -> set[Path]:
+    """WAVs that should carry FRQ data: no alias of the file is unpitched."""
+    by_wav: dict[Path, list[str]] = {}
+    for alias, oto in aliases.items():
+        by_wav.setdefault(oto.wav, []).append(alias)
+    return {wav for wav, labels in by_wav.items() if not any(is_unpitched(a) for a in labels)}
 
 
 def parse_freq(raw: bytes) -> tuple[int, float, np.ndarray]:
@@ -170,13 +186,33 @@ def parse_freq(raw: bytes) -> tuple[int, float, np.ndarray]:
     return hop, mean, values
 
 
+def frequency_amplitude(audio: np.ndarray) -> np.ndarray:
+    # The pinned pYIN wrapper shifts its estimate by one hop and drops that frame.
+    count = audio.size // HOP - 1
+    blocks = audio[:count * HOP].reshape(count, HOP)
+    return np.mean(np.abs(blocks), axis=1) * 32768
+
+
+def verify_frequency_source(raw: bytes, audio: np.ndarray) -> tuple[int, float, np.ndarray]:
+    hop, mean, values = parse_freq(raw)
+    amplitude = frequency_amplitude(audio)
+    if values.shape[0] != amplitude.size or not np.allclose(
+        values[:, 1], amplitude, rtol=1e-8, atol=1e-8,
+    ):
+        raise ValueError("FREQ0003 frame count or amplitude does not match its WAV")
+    return hop, mean, values
+
+
 class Worldline:
-    def __init__(self, library: Path):
+    def __init__(self, library: Path, *, peak_compensation: int = 86):
         if platform.system() != "Linux" or platform.machine() not in {"x86_64", "amd64"}:
             raise RuntimeError("The headless Worldline harness requires Linux x86-64")
         digest = hashlib.sha256(library.read_bytes()).hexdigest()
         if digest != ENGINE_SHA256:
             raise RuntimeError(f"Worldline binary differs from pinned SHA-256: {digest}")
+        if not 0 <= peak_compensation <= 100:
+            raise ValueError("Worldline peak compensation must be in 0–100")
+        self.peak_compensation = peak_compensation
         self.lib = C.CDLL(str(library.resolve()))
         stdlib = C.CDLL("libstdc++.so.6")
         self.delete_array = getattr(stdlib, "_ZdaPv")
@@ -211,12 +247,12 @@ class Worldline:
             raise ValueError("Worldline returned non-finite pitch values")
         return np.maximum(result, 0)
 
-    def render(self, oto: Oto, tone: int, length_ms: float) -> np.ndarray:
+    def render(self, oto: Oto, tone: int, length_ms: float, *, consonant_velocity: int = 100) -> np.ndarray:
         audio = read_audio(oto.wav)
         frq_file = frequency_path(oto.wav)
         frq_data = frq_file.read_bytes() if frq_file.exists() else b""
         if frq_data:
-            parse_freq(frq_data)
+            verify_frequency_source(frq_data, audio)
         frq = C.create_string_buffer(frq_data)
         source_end = oto.offset - oto.cutoff if oto.cutoff < 0 else audio.size * 1000 / RATE - oto.cutoff
         if not 0 <= oto.offset <= source_end <= audio.size * 1000 / RATE + 0.05:
@@ -226,8 +262,8 @@ class Worldline:
         bend = np.zeros(pitch_steps, dtype=np.int32)
         request = SynthRequest(
             RATE, audio.size, audio.ctypes.data, len(frq_data), C.addressof(frq),
-            tone, 100, oto.offset, required_ms, oto.consonant, oto.cutoff, 100, 0, TEMPO,
-            bend.size, bend.ctypes.data, 0, 0, 86, 0, 0, 100,
+            tone, consonant_velocity, oto.offset, required_ms, oto.consonant, oto.cutoff, 100, 0, TEMPO,
+            bend.size, bend.ctypes.data, 0, 0, self.peak_compensation, 0, 0, 100,
         )
         buffer = C.c_void_p()
         count = self.lib.Resample(C.byref(request), C.byref(buffer))
@@ -247,14 +283,22 @@ def make_frequency_data(
         by_wav.setdefault(oto.wav, []).append(alias)
     result = []
     for wav, labels in by_wav.items():
-        if any(alias in UNPITCHED for alias in labels):
+        if any(is_unpitched(alias) for alias in labels):
             continue
         path = frequency_path(wav)
+        audio = read_audio(wav)
         row = (analysis or {}).get(wav.name, {})
         reference = row.get("median_f0_hz")
         highpass = min(150, max(50, round(reference * 0.65))) if reference else 150
-        if refresh or not path.exists() or path.stat().st_mtime_ns <= wav.stat().st_mtime_ns:
-            audio = read_audio(wav)
+        verified = None
+        if not refresh:
+            try:
+                source_stat = wav.stat()
+                if path.stat().st_mtime_ns > max(source_stat.st_mtime_ns, source_stat.st_ctime_ns):
+                    verified = verify_frequency_source(path.read_bytes(), audio)
+            except (OSError, ValueError):
+                pass
+        if verified is None:
             filtered = sosfiltfilt(pitch_filter(highpass), audio)
             pitch = engine.f0(filtered)
             centers = np.arange(pitch.size) * HOP
@@ -271,21 +315,19 @@ def make_frequency_data(
                 result.append({"wav": wav.name, "status": "no voiced frames"})
                 path.unlink(missing_ok=True)
                 continue
-            amplitude = np.zeros(pitch.size)
-            for i in range(pitch.size):
-                block = audio[i * HOP:(i + 1) * HOP]
-                if block.size:
-                    amplitude[i] = np.mean(np.abs(block)) * 32768
+            amplitude = frequency_amplitude(audio)
+            if len(amplitude) != len(pitch):
+                raise ValueError(f"Pinned Worldline returned an unexpected pitch frame count: {wav.name}")
             average_f0 = float(pitch[pitch > 0].mean())
             payload = (
                 FRQ_HEADER.pack(b"FREQ0003", HOP, average_f0, bytes(16), pitch.size)
                 + np.column_stack((pitch, amplitude)).astype("<f8").tobytes()
             )
-            parse_freq(payload)
             temp = path.with_suffix(".frq.tmp")
+            verified = verify_frequency_source(payload, audio)
             temp.write_bytes(payload)
             temp.replace(path)
-        _, avg_f0, frames = parse_freq(path.read_bytes())
+        _, avg_f0, frames = verified
         stats = {
             "wav": wav.name, "file": path.name, "frames": len(frames),
             "average_f0_hz": round(avg_f0, 3), "status": "validated",
@@ -361,7 +403,7 @@ def make_tests(output_dir: Path, alias_map: list[str]) -> dict[str, list[Note]]:
     available = set(alias_map)
     if not available:
         raise ValueError("No aliases available for test project")
-    ordered = sorted(available, key=lambda a: (a in UNPITCHED, a))
+    ordered = sorted(available, key=lambda a: (is_unpitched(a), a))
     coverage = sequential([(alias, 60, 360, 300) for alias in ordered])
     vowels = sequential([
         (alias, tone, duration, 180)
@@ -434,7 +476,9 @@ def measure_note(
     ]
     pitch = None
     voiced_ratio = None
-    if center.size >= time_to_samples(55) and note.lyric not in UNPITCHED:
+    pitch_span = None
+    pitch_step = None
+    if center.size >= time_to_samples(55) and not is_unpitched(note.lyric):
         analysis_audio = sosfiltfilt(pitch_filter(145), center)
         track = engine.f0(analysis_audio, method=0)
         voiced = track[track > 0]
@@ -446,6 +490,13 @@ def measure_note(
         voiced_ratio = round(voiced.size / track.size, 3)
         if voiced.size:
             pitch = float(np.median(voiced))
+            cents = 1200 * np.log2(voiced / pitch)
+            pitch_span = round(float(np.ptp(np.percentile(cents, [10, 90]))), 3)
+            adjacent = (track[1:] > 0) & (track[:-1] > 0)
+            if np.any(adjacent):
+                pitch_step = round(float(np.max(np.abs(
+                    1200 * np.log2(track[1:][adjacent] / track[:-1][adjacent]),
+                ))), 3)
     return {
         **vars(note),
         "duration_ms": round(duration, 3),
@@ -457,6 +508,8 @@ def measure_note(
         "expected_f0_hz": round(expected_f0, 3),
         "rendered_f0_hz": round(pitch, 3) if pitch else None,
         "pitch_error_cents": round(1200 * math.log2(pitch / expected_f0), 3) if pitch else None,
+        "center_pitch_p90_p10_cents": pitch_span,
+        "center_pitch_max_adjacent_step_cents": pitch_step,
         "nonzero": bool(np.max(np.abs(audio)) > SILENCE_FLOOR),
         "samples_over_full_scale": int(np.count_nonzero(np.abs(audio) >= 1)),
     }
@@ -464,33 +517,57 @@ def measure_note(
 
 def render_section(
     engine: Worldline, aliases: dict[str, Oto], notes: list[Note],
+    source_analysis: dict[str, dict] | None = None,
+    *, consonant_velocity: int = 100,
 ) -> tuple[np.ndarray, list[dict]]:
     last_end = max(note.position + note.duration for note in notes)
     result = np.zeros(time_to_samples(ticks_to_ms(last_end) + 180), dtype=np.float64)
     metrics = []
+    stretch = 2 ** (1 - consonant_velocity / 100)
     for i, note in enumerate(notes):
         timing = aliases.get(note.lyric)
         if timing is None:
             raise ValueError(f"Unresolved lyric {note.lyric!r}")
         duration = ticks_to_ms(note.duration)
         pos = ticks_to_ms(note.position)
-        lead = max(timing.preutter, 0.0)
+        rendered_preutter = timing.preutter * stretch
+        lead = max(rendered_preutter, 0.0)
         if i:
             prev = notes[i - 1]
             # Preserve a useful part of short notes when the next onset overlaps.
             gap = ticks_to_ms(note.position - prev.position - prev.duration)
             lead = min(lead, max(0, gap) + ticks_to_ms(prev.duration) * 0.68)
-        overlap = max(0.0, min(timing.overlap, lead))
-        skip = max(0.0, timing.preutter - lead)
+        overlap = max(0.0, min(timing.overlap * stretch, lead))
+        skip = max(0.0, rendered_preutter - lead)
         next_timing = aliases[notes[i + 1].lyric] if i + 1 < len(notes) else None
         next_note = notes[i + 1] if next_timing else None
         adjacent = next_note is not None and next_note.position == note.position + note.duration
-        next_lead = min(max(next_timing.preutter, 0.0), duration * 0.68) if adjacent else 0.0
-        next_overlap = min(max(next_timing.overlap, 0.0), next_lead) if adjacent else 0.0
+        next_lead = min(max(next_timing.preutter * stretch, 0.0), duration * 0.68) if adjacent else 0.0
+        next_overlap = min(max(next_timing.overlap * stretch, 0.0), next_lead) if adjacent else 0.0
         fade_out = max(4.0, next_overlap) if adjacent else 12.0
         effective_duration = max(7.0, duration - next_lead + next_overlap)
-        audio = engine.render(timing, note.tone, skip + lead + duration + 2)
-        metrics.append(measure_note(engine, note, audio, timing.preutter, duration))
+        audio = engine.render(timing, note.tone, skip + lead + duration + 2, consonant_velocity=consonant_velocity)
+        measured = measure_note(engine, note, audio, rendered_preutter, duration)
+        source_info = (source_analysis or {}).get(timing.wav.name)
+        if source_info:
+            onset = source_info.get("consonant_onset_s")
+            if onset is not None:
+                effective_start = timing.offset + skip / stretch
+                measured["onset_trimmed_ms"] = round(max(0, effective_start - onset * 1000), 3)
+                # Compare the same pre-onset interval at unity consonant speed.
+                # Guard the boundary for WORLD's analysis frames and onset uncertainty.
+                probe_start = skip + 5
+                probe_end = onset * 1000 - timing.offset - 8
+                if consonant_velocity == 100 and probe_end - probe_start >= 12 and probe_end <= timing.consonant:
+                    rendered = audio[time_to_samples(probe_start):time_to_samples(probe_end)]
+                    source = read_audio(timing.wav)[
+                        time_to_samples(timing.offset + probe_start):
+                        time_to_samples(timing.offset + probe_end)
+                    ]
+                    measured["prespeech_source_rms_dbfs"] = dbfs(source)
+                    measured["prespeech_rendered_rms_dbfs"] = dbfs(rendered)
+        measured["skipped_preutterance_ms"] = round(skip, 3)
+        metrics.append(measured)
         raw_start = time_to_samples(skip)
         raw_end = raw_start + time_to_samples(lead + effective_duration)
         emitted = audio[raw_start:raw_end].astype(np.float64)
@@ -499,6 +576,9 @@ def render_section(
         emitted[:fade_in_count] *= np.sin(np.linspace(0, np.pi / 2, fade_in_count)) ** 2
         emitted[-fade_out_count:] *= np.cos(np.linspace(0, np.pi / 2, fade_out_count)) ** 2
         start = time_to_samples(pos - lead)
+        if start < 0:
+            emitted = emitted[-start:]
+            start = 0
         result[start:start + emitted.size] += emitted
     return result, metrics
 
@@ -599,7 +679,7 @@ def run_tests(
         ],
         "coverage_aliases_without_measurable_center_pitch": [
             note["lyric"] for note in report["renders"]["coverage"]["notes"]
-            if note["pitch_error_cents"] is None and note["lyric"] not in UNPITCHED
+            if note["pitch_error_cents"] is None and not is_unpitched(note["lyric"])
         ],
         "coverage_pitch_outliers_over_50_cents": [
             note["lyric"] for note in report["renders"]["coverage"]["notes"]

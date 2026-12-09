@@ -1,9 +1,12 @@
+import math
 from pathlib import Path
 import tempfile
 import unittest
 import wave
 
-from voicebank import build_voicebank, make_oto, normalize_alias, validate_voicebank
+import numpy as np
+
+from voicebank import CORE, EXTENDED, build_voicebank, make_oto, normalize_alias, validate_voicebank
 
 
 def wav_fixture(directory: Path, name: str, seconds: float = 1.0) -> None:
@@ -76,6 +79,47 @@ class VoicebankTests(unittest.TestCase):
             oto_path.write_text("別.wav=あ,200,110,-500,80,25\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "invalid alias, WAV reference"):
                 validate_voicebank(bank)
+
+
+    def test_compatibility_forms_resolve_to_known_aliases(self):
+        cases = {
+            "ｶﾞ": "が", "ｷｬ": "きゃ", "ｳﾞｧ": "ゔぁ", "ＫＡ": "か", "Ｓｈｉ": "し",
+            "か\u309b": "が", "は\u309c": "ぱ", "ﾌﾞﾚｽ": "ぶれす", "Ｂｒ": "息",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(expected, normalize_alias(raw))
+        # Unknown labels are not folded, so the bank keeps the recorded spelling.
+        self.assertEqual("ﾃｽﾄ", normalize_alias("ﾃｽﾄ"))
+
+    def test_generated_timings_always_satisfy_openutau_and_project_bounds(self):
+        # Seeded property check over random, partly missing and out-of-order landmarks.
+        rng = np.random.default_rng(2024)
+        aliases = [*CORE, *EXTENDED, "息"]
+        keys = ("consonant_onset_s", "vowel_onset_s", "stable_start_s", "stable_end_s", "useful_end_s")
+        for case in range(3000):
+            duration = float(rng.uniform(0.05, 5))
+            points = np.sort(rng.uniform(0, duration, len(keys)))
+            order = rng.permutation(len(keys)) if rng.random() < 0.2 else range(len(keys))
+            row = {"alias": aliases[rng.integers(len(aliases))], "duration_s": duration}
+            for key, index in zip(keys, order):
+                row[key] = None if rng.random() < 0.1 else float(points[index])
+            row["breath"] = row["alias"] == "息"
+            oto = make_oto(row)
+            total = 1000 * duration
+            right = oto.offset_ms - oto.cutoff_ms
+            with self.subTest(case=case, row=row):
+                self.assertTrue(all(math.isfinite(v) for v in oto.values()))
+                # VoicebankErrorChecker at build/0.1.539
+                self.assertGreaterEqual(oto.offset_ms, 0)
+                self.assertGreaterEqual(oto.preutterance_ms, 0)
+                self.assertGreaterEqual(oto.consonant_ms, 0)
+                self.assertLessEqual(right, total + 0.001)
+                self.assertGreater(right, oto.offset_ms + oto.consonant_ms)
+                self.assertGreaterEqual(right + 0.001, oto.offset_ms + max(oto.preutterance_ms, oto.overlap_ms))
+                # This project's stricter attack bounds
+                self.assertLessEqual(oto.overlap_ms, oto.preutterance_ms + 0.001)
+                self.assertLessEqual(oto.preutterance_ms, oto.consonant_ms + 0.001)
 
 
 if __name__ == "__main__":

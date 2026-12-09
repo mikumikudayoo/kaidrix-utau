@@ -10,8 +10,8 @@ import yaml
 from scipy.io import wavfile
 
 from synthesis import (
-    FRQ_HEADER, HOP, RATE, Worldline, frequency_path, make_frequency_data, make_tests,
-    parse_freq, read_oto, render_section,
+    FRQ_HEADER, HOP, RATE, Worldline, frequency_path, is_unpitched, make_frequency_data, make_tests,
+    parse_freq, pitched_wavs, read_audio, read_oto, render_section, verify_frequency_source,
 )
 
 
@@ -39,6 +39,20 @@ class SynthesisTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "length"):
             parse_freq(raw[:-1])
 
+    def test_unpitched_aliases_match_breath_and_geminate_labels(self):
+        for alias in ("息", "br", "breath", "ぶれす", "inhale", "っ", "cl", "っ_alt2", "息_alt3"):
+            self.assertTrue(is_unpitched(alias), alias)
+        for alias in ("あ", "か", "a", "ka", "あ_alt2"):
+            self.assertFalse(is_unpitched(alias), alias)
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in ("あ.wav", "っ.wav", "ぶれす.wav"):
+                wavfile.write(root / name, RATE, np.zeros(RATE, dtype=np.int16))
+            (root / "oto.ini").write_text(
+                "あ.wav=あ,0,10,-500,5,2\nあ.wav=a,0,10,-500,5,2\nっ.wav=っ,0,10,-500,5,2\n"
+                "っ.wav=cl,0,10,-500,5,2\nぶれす.wav=ぶれす,0,10,-500,5,2\n", encoding="utf-8")
+            self.assertEqual({(root / "あ.wav").resolve()}, pitched_wavs(read_oto(root)))
+
     @unittest.skipUnless(os.environ.get("KAIDRIX_TEST_WORLDLINE"), "Pinned Worldline engine unspecified")
     def test_native_frequency_and_synthesis_round_trip(self):
         with TemporaryDirectory() as folder:
@@ -61,6 +75,17 @@ class SynthesisTest(unittest.TestCase):
             self.assertTrue(np.all(np.isfinite(audio)))
             self.assertGreater(np.max(np.abs(audio)), 0.05)
             self.assertAlmostEqual(notes[0]["pitch_error_cents"], 0, delta=5)
+            old = wav.stat()
+            old_frq = frequency_path(wav).read_bytes()
+            replacement = 0.16 * env * np.sin(2 * np.pi * 234 * t)
+            wavfile.write(wav, RATE, np.rint(replacement * 32768).astype(np.int16))
+            os.utime(wav, ns=(old.st_atime_ns, old.st_mtime_ns))
+            self.assertEqual(wav.stat().st_size, old.st_size)
+            with self.assertRaisesRegex(ValueError, "does not match its WAV"):
+                verify_frequency_source(old_frq, read_audio(wav))
+            make_frequency_data(engine, aliases)
+            _, replaced_f0, _ = verify_frequency_source(frequency_path(wav).read_bytes(), read_audio(wav))
+            self.assertAlmostEqual(replaced_f0, 234, delta=3)
 
 
 if __name__ == "__main__":

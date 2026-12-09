@@ -1,0 +1,56 @@
+# Kaidrix processing tools
+
+These scripts build and validate a private OpenUtau Japanese CV voicebank from WAVs supplied with the voice provider's permission. Keep downloaded WAVs, the output directory, and rendered tests in private storage.
+
+## Setup
+
+Use Python 3.12. Create an environment in the tools directory or another location separate from the audio data.
+
+```sh
+python3.12 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m unittest discover -v
+```
+
+For OpenUtau synthesis, use the native Worldline library from the official OpenUtau Linux x64 release specified in the synthesis instructions below. NumPy, SciPy, Praat, and Worldline run locally. Matplotlib uses a local non-interactive backend. Set `MPLCONFIGDIR` to a writable cache if needed.
+
+## Build from local WAVs
+
+Download the source WAVs through an authorized Drive session. Place the exact original files in a dedicated directory. Paths below are examples.
+
+```sh
+python pipeline.py --source /path/to/private/input --root /path/to/private/kaidrix --jobs 6
+```
+
+When a Drive connector download is named by file ID, supply its metadata using `--inventory /path/to/drive-inventory.json`. Each record supplies `id`, `title`, `size` and `mime_type`. The corresponding input WAV is `<id>.wav`. Download links and Google credentials are unnecessary for subsequent builds.
+
+The build preserves originals by SHA-256 and creates separate NFC working copies. The original archive retains previous hashes on replacement. The manifest describes the current build. An input filename recorded twice after NFC normalization is excluded pending selection. Identical decoded PCM across distinct names is reported for review. By default, retake entries are excluded and usable review entries remain available.
+
+To update a recording, substitute the new WAV in the private input directory and run the same command. The content-addressed cache reuses analysis and restoration for unchanged source hashes, analysis code, dependencies, and audio options. Output is rebuilt so aliases and artifacts reflect the full current input. Keep the source name, including decomposed Unicode spelling, if preserving the original inventory. Use a configuration copy with `--config` to adjust restoration thresholds or specify evidence-backed per-file timing and status overrides. Any `status` override requires a written `reason`. Settings are keyed by NFC filename. Set `sha256` on an override to apply it only to that exact take. Keep recording-specific overrides in a private configuration file. Pitch is analyzed without modifying the samples' pitch.
+
+## Synthesis and sealing
+
+`synthesis.py` can create USTX test projects without a renderer. To render locally, use `--worldline` with the official Linux x64 native library from OpenUtau [build/0.1.539](https://github.com/stakira/OpenUtau/releases/tag/build%2F0.1.539) for the pinned headless reproduction. Use the Linux release's `libworldline.so` or the pinned library below. The script checks the library hash before calling native code. [Official pinned Worldline library](https://raw.githubusercontent.com/openutau/OpenUtau/build/0.1.539/runtimes/linux-x64/native/libworldline.so) The headless test exercises OpenUtau's actual Classic resampler through its native API.
+
+```sh
+PRIVATE_ROOT=/path/to/private/kaidrix
+python synthesis.py \
+  --bank "$PRIVATE_ROOT/deliverables/Kaidrix" \
+  --original-bank "$PRIVATE_ROOT/cache/original-bank" \
+  --analysis "$PRIVATE_ROOT/deliverables/sample-analysis.json" \
+  --output "$PRIVATE_ROOT/deliverables/tests" \
+  --worldline /path/to/libworldline.so \
+  --frequency-data --ab-alias あ --ab-alias な --ab-alias ぱ --ab-alias し --ab-alias ちょ --ab-alias きょ
+python seal.py "$PRIVATE_ROOT"
+python reports.py "$PRIVATE_ROOT"
+```
+
+The frequency files are generated on the working bank. The sealing step recreates the installable ZIP and verifies the extracted file bytes and oto entries. The source voicebank WAVs remain at their original pitch.
+
+## Test in OpenUtau
+
+1. Choose **Tools → Install Singer**, select `kaidrix-voicebank.zip`, then open a supplied `.ustx` project.
+2. Select **Kaidrix** and **Default Phonemizer** on the track if your installation prompts for either. Choose **Classic** with the bundled **WORLDLINE** resampler, then render.
+3. Use the full coverage part to verify name resolution, then listen to vowels, quick CV transitions, repeated notes, pitch changes, and the melody. The A/B renders use identical notes and gain. Pay particular attention to pronunciation and the audio identified in the quality report.
+4. In **Tools → Singers**, open **Kaidrix** and inspect preutterance, overlap, and consonant landmarks for any suspicious entry.

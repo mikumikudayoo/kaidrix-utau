@@ -1,0 +1,67 @@
+"""Validate USTX generation and the optional pinned native synthesis path."""
+
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+import numpy as np
+import yaml
+from scipy.io import wavfile
+
+from synthesis import (
+    FRQ_HEADER, HOP, RATE, Worldline, frequency_path, make_frequency_data, make_tests,
+    parse_freq, read_oto, render_section,
+)
+
+
+class SynthesisTest(unittest.TestCase):
+    def test_ustx_contains_each_primary_alias(self):
+        with TemporaryDirectory() as folder:
+            out = Path(folder)
+            aliases = ["あ", "か", "さ", "ん", "息"]
+            make_tests(out, aliases)
+            project = yaml.safe_load((out / "kaidrix-test.ustx").read_text(encoding="utf-8"))
+            self.assertEqual(project["ustx_version"], "0.6")
+            self.assertEqual(project["tracks"][0]["phonemizer"], "OpenUtau.Core.DefaultPhonemizer")
+            self.assertEqual(
+                {n["lyric"] for n in project["voice_parts"][0]["notes"]}, set(aliases),
+            )
+            self.assertNotIn(
+                "の", [n["lyric"] for part in project["voice_parts"] for n in part["notes"]],
+            )
+
+    def test_frequency_format_detects_malformed_data(self):
+        frame = np.array([[250, 1000], [0, 36]], dtype="<f8").tobytes()
+        raw = FRQ_HEADER.pack(b"FREQ0003", HOP, 250, bytes(16), 2) + frame
+        hop, mean, values = parse_freq(raw)
+        self.assertEqual((hop, mean, values.shape), (HOP, 250, (2, 2)))
+        with self.assertRaisesRegex(ValueError, "length"):
+            parse_freq(raw[:-1])
+
+    @unittest.skipUnless(os.environ.get("KAIDRIX_TEST_WORLDLINE"), "Pinned Worldline engine unspecified")
+    def test_native_frequency_and_synthesis_round_trip(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            t = np.arange(RATE * 2) / RATE
+            env = np.minimum(np.clip((t - 0.3) * 40, 0, 1), np.clip((1.7 - t) * 20, 0, 1))
+            wave = env * sum(np.sin(2 * np.pi * harmonic * 247 * t) / harmonic
+                             for harmonic in range(1, 8)) * 0.14
+            wav = root / "あ.wav"
+            wavfile.write(wav, RATE, np.rint(wave * 32768).astype(np.int16))
+            (root / "oto.ini").write_text("あ.wav=あ,285,65,-1300,20,8\n", encoding="utf-8")
+            engine = Worldline(Path(os.environ["KAIDRIX_TEST_WORLDLINE"]))
+            aliases = read_oto(root)
+            result = make_frequency_data(engine, aliases)
+            self.assertEqual(result[0]["status"], "validated")
+            _, measured, _ = parse_freq(frequency_path(wav).read_bytes())
+            self.assertAlmostEqual(measured, 247, delta=3)
+            sections = make_tests(root, ["あ"])
+            audio, notes = render_section(engine, aliases, sections["coverage"])
+            self.assertTrue(np.all(np.isfinite(audio)))
+            self.assertGreater(np.max(np.abs(audio)), 0.05)
+            self.assertAlmostEqual(notes[0]["pitch_error_cents"], 0, delta=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

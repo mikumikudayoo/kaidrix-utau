@@ -1,0 +1,249 @@
+"""Build and verify a private OpenUtau Japanese CV bank from local recordings."""
+
+import argparse
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+import csv
+from hashlib import sha256
+from importlib.metadata import PackageNotFoundError, version
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
+from zipfile import ZIP_DEFLATED, ZipFile
+
+from audio_analysis import analyze, plots
+from preservation import checksum, preserve, write_json
+from restoration import restore
+from voicebank import build_voicebank, validate_voicebank
+
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_CONFIG = HERE / "config.json"
+
+
+def dependency_versions():
+    dependencies = {}
+    for name in ("numpy", "scipy", "praat-parselmouth", "matplotlib", "PyYAML"):
+        try:
+            dependencies[name] = version(name)
+        except PackageNotFoundError:
+            dependencies[name] = None
+    return dependencies
+
+
+def classify(row, config, override):
+    if override and "status" in override:
+        reason = override.get("reason", "").strip()
+        if override["status"] not in {"PASS", "RESTORED", "REVIEW", "RETAKE"} or not reason:
+            raise ValueError("A classification override requires a valid status and a reason")
+        return override["status"], [reason]
+    if row.get("normalization_collision") or row.get("duplicate_pcm"):
+        return "REVIEW", ["Filename normalization collision or identical PCM warrants label review"]
+    if row.get("analysis_error"):
+        return "REVIEW", ["WAV could not be analyzed"]
+    if not row["breath"] and not row.get("median_f0_hz"):
+        if row.get("peak_dbfs", -160) <= -48:
+            return "RETAKE", ["No detected voiced vowel and recording peak at or below −48 dBFS"]
+        return "REVIEW", ["Pitch tracker found no reliable sustained voiced region"]
+    flags = [
+        flag for flag in row.get("flags", [])
+        if not any(flag.startswith(prefix) for prefix in config["informational_flag_prefixes"])
+    ]
+    reasons = [flag.replace("_", " ") for flag in flags]
+    consonant_onset = row.get("consonant_onset_s")
+    useful_end = row.get("useful_end_s")
+    if consonant_onset is not None and useful_end is not None:
+        for artifact in row.get("artifacts", []):
+            event_start = artifact.get("start_s")
+            event_end = artifact.get("end_s")
+            if event_start is not None and event_end is not None and event_end > consonant_onset and event_start < useful_end:
+                reasons.append(artifact["kind"].replace("_", " ") + " inside useful audio")
+    if row.get("clipping_count", 0):
+        reasons.append("Source includes clipped samples")
+    pitch_span = row.get("pitch_p90_p10_cents")
+    if pitch_span is not None and pitch_span >= config["review_pitch_span_cents"]:
+        reasons.append("Wide pitch range within the sustained voiced region")
+    if reasons:
+        return "REVIEW", list(dict.fromkeys(reasons))
+    return ("RESTORED" if row["restoration_applied"] else "PASS"), []
+
+
+def process(task):
+    item, root, config, signature = task
+    filename = item["normalized_filename"]
+    alias = Path(filename).stem
+    override = config["overrides"].get(filename, {})
+    if override.get("sha256", item["sha256"]) != item["sha256"]:
+        override = {}
+    key = sha256(json.dumps([signature, item["sha256"], filename, override], sort_keys=True).encode()).hexdigest()
+    cache = root / "cache" / "audio" / key
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    measurements = cache / "analysis.json"
+    processed = cache / filename
+    source = root / item["working"]
+    if measurements.is_file() and processed.is_file():
+        row = json.loads(measurements.read_text(encoding="utf-8"))
+        if row.get("processed_sha256") != checksum(processed):
+            raise ValueError(f"Processed cache checksum mismatch for {filename}")
+    else:
+        row = analyze(source, alias)
+        for field, value in override.get("timing", {}).items():
+            if field not in {"consonant_onset_s", "vowel_onset_s", "stable_start_s", "stable_end_s", "useful_end_s"}:
+                raise ValueError(f"Unknown timing override {field}")
+            if not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= row["duration_s"]:
+                raise ValueError(f"Invalid {field} override for {filename}")
+            row[field] = value
+        row["breath"] = bool(row.get("is_breath", row.get("breath", False)))
+        restoration_config = config["restoration"] | override.get("restoration", {})
+        restoration = restore(source, processed, row, restoration_config)
+        row |= {**restoration, "restoration_applied": restoration["applied"]}
+        row["processed_sha256"] = checksum(processed)
+        write_json(measurements, row)
+    row |= item
+    row["filename"] = filename
+    row["alias"] = alias
+    if override.get("evidence"):
+        row["review_evidence"] = override["evidence"]
+    row["status"], row["reasons"] = classify(row, config, override)
+    return row, processed
+
+
+def csv_file(path, rows):
+    first = ["source_filename", "filename", "alias", "status", "reasons"]
+    fields = first + sorted({field for row in rows for field in row} - set(first))
+    with path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({
+                key: json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value
+                for key, value in row.items()
+            })
+
+
+def diagnostics(task):
+    source, row, target = task
+    plots(source, row, target)
+    if not target.is_file() or not target.stat().st_size:
+        raise ValueError(f"Diagnostic plot missing for {row['filename']}")
+
+
+def package(bank, archive):
+    validation = validate_voicebank(bank)
+    with ZipFile(archive, "w", ZIP_DEFLATED, compresslevel=6) as zip_file:
+        for entry in sorted(bank.rglob("*")):
+            if entry.is_file():
+                zip_file.write(entry, f"Kaidrix/{entry.relative_to(bank).as_posix()}")
+    with TemporaryDirectory() as temporary:
+        with ZipFile(archive) as zip_file:
+            if zip_file.testzip() is not None:
+                raise ValueError("Archive CRC check failed")
+            zip_file.extractall(temporary)
+        extracted = Path(temporary) / "Kaidrix"
+        if validate_voicebank(extracted) != validation:
+            raise ValueError("Extracted bank validation differs from staged bank")
+        for file in bank.rglob("*"):
+            if file.is_file() and checksum(file) != checksum(extracted / file.relative_to(bank)):
+                raise ValueError(f"Extracted checksum differs for {file.name}")
+    return validation
+
+
+def build(args):
+    os.umask(0o077)
+    root = args.root.resolve()
+    delivery = root / "deliverables"
+    delivery.mkdir(parents=True, exist_ok=True)
+    config = json.loads(args.config.read_text(encoding="utf-8"))
+    manifest = preserve(args.source, root, args.inventory)
+    if manifest["failures"]:
+        raise ValueError(f"Acquisition or decoding incomplete. See {root / 'originals-manifest.json'}")
+    if not manifest["files"]:
+        raise ValueError("No WAVs were found")
+    unknown_overrides = set(config["overrides"]) - {item["normalized_filename"] for item in manifest["files"]}
+    if unknown_overrides:
+        raise ValueError(f"Overrides refer to absent WAVs: {sorted(unknown_overrides)}")
+    versions = dependency_versions()
+    signature = {
+        "modules": [checksum(HERE / name) for name in ("pipeline.py", "audio_analysis.py", "restoration.py")],
+        "dependencies": versions,
+        "restoration": config["restoration"],
+    }
+    tasks = [(item, root, config, signature) for item in manifest["files"]]
+    with ProcessPoolExecutor(max_workers=args.jobs) as pool:
+        results = list(pool.map(process, tasks))
+    results.sort(key=lambda result: (result[0]["filename"], result[0]["sha256"]))
+    rows = [row for row, _ in results]
+    bank_rows = []
+    with TemporaryDirectory(prefix="build-", dir=root) as staging:
+        stage = Path(staging)
+        bank = stage / "Kaidrix"
+        raw_bank = stage / "original-bank"
+        figures = stage / "diagnostics"
+        for directory in (bank, raw_bank, figures):
+            directory.mkdir()
+        figure_tasks = []
+        for index, (row, processed) in enumerate(results, 1):
+            filename = row["filename"]
+            if row["status"] in {"REVIEW", "RETAKE"} or row.get("flags"):
+                figure = figures / f"{index:03d}-{Path(filename).stem}.png"
+                figure_tasks.append((root / row["working"], row, figure))
+                row["diagnostic"] = f"diagnostics/{figure.name}"
+            if row["normalization_collision"]:
+                row["included"] = False
+                continue
+            row["included"] = row["status"] != "RETAKE"
+            if row["included"]:
+                shutil.copyfile(processed, bank / filename)
+                shutil.copyfile(root / row["working"], raw_bank / filename)
+                bank_rows.append(row)
+        if figure_tasks and not args.skip_plots:
+            with ProcessPoolExecutor(max_workers=min(args.jobs, 4)) as pool:
+                list(pool.map(diagnostics, figure_tasks))
+        elif args.skip_plots:
+            for row in rows:
+                row.pop("diagnostic", None)
+        alias_map = build_voicebank(bank, bank_rows)
+        shutil.copyfile(bank / "oto.ini", raw_bank / "oto.ini")
+        validation = package(bank, stage / "kaidrix-voicebank.zip")
+        write_json(stage / "alias-map.json", alias_map)
+        write_json(stage / "sample-analysis.json", rows)
+        csv_file(stage / "sample-analysis.csv", rows)
+        summary = {
+            "sources": len(rows),
+            "statuses": dict(Counter(row["status"] for row in rows)),
+            "restorations_applied": sum(row["restoration_applied"] for row in rows),
+            "plots": len(figure_tasks) if not args.skip_plots else 0,
+            "dependencies": versions,
+            "validation": validation,
+            "archive_sha256": checksum(stage / "kaidrix-voicebank.zip"),
+        }
+        write_json(stage / "build-summary.json", summary)
+        for name in ("Kaidrix", "diagnostics", "kaidrix-voicebank.zip", "alias-map.json",
+                     "sample-analysis.json", "sample-analysis.csv", "build-summary.json"):
+            target = delivery / name
+            if target.is_dir():
+                shutil.rmtree(target)
+            os.replace(stage / name, target)
+        original_bank = root / "cache" / "original-bank"
+        if original_bank.is_dir():
+            shutil.rmtree(original_bank)
+        os.replace(raw_bank, original_bank)
+    print(json.dumps(summary, ensure_ascii=False))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, required=True, help="Directory of source WAVs")
+    parser.add_argument("--root", type=Path, required=True, help="Private archive and output directory")
+    parser.add_argument("--inventory", type=Path, help="Drive inventory if WAVs are stored under Drive IDs")
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--jobs", type=int, default=min(6, os.cpu_count() or 1))
+    parser.add_argument("--skip-plots", action="store_true", help="Use for intermediate runs")
+    build(parser.parse_args())
+
+
+if __name__ == "__main__":
+    main()

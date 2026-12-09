@@ -1,0 +1,13 @@
+{
+  "restoration": {},
+  "review_pitch_span_cents": 130,
+  "informational_flag_prefixes": [
+    "background_noise",
+    "long_leading_silence",
+    "long_trailing_silence",
+    "possible_handling_or_tap",
+    "external_transient",
+    "possible_chirp"
+  ],
+  "overrides": {}
+}

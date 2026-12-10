@@ -36,7 +36,7 @@ Recording-specific landmark corrections can also live in a separate private file
 - `sha256` of the source take, so a retake never inherits it;
 - `timing` with any of `consonant_onset_s`, `vowel_onset_s`, `stable_start_s`, `stable_end_s`, `useful_end_s`;
 - `reason`, `evidence`, and `confidence` (`low`, `medium` or `high`);
-- `previous`: the automatic value of each changed field when the override was written, so a reader can see what was replaced;
+- `previous`: when available, the earlier automatic value of each changed field, so a reader can see what was replaced;
 - `needs_human_review`: `true` until someone has listened and accepted the change, then `false`.
 
 Private entries replace config entries for the same file. The build:
@@ -47,7 +47,7 @@ Private entries replace config entries for the same file. The build:
 
 Overrides are part of the cache key, so incremental rebuilds keep them.
 
-Romaji aliases follow Japanese IME spelling. `si zi ti tu di du tyu dyu` name different syllables in Kunrei/IME and in romaji UTAU lists, so the bank does not emit them. Use hiragana, or `swi zwi thi twu dhi dwu thu dhu` for すぃ ずぃ てぃ とぅ でぃ どぅ てゅ でゅ. See `CV_OTO_REFINEMENT.md`.
+Romaji aliases follow Japanese IME spelling. `si zi ti tu di du tyu dyu` name different syllables in Kunrei/IME and in romaji UTAU lists, so these lyrics are unavailable. A WAV whose name uses one of those spellings keeps its filename and gets a `review_*` alias pending label review. Use hiragana, or `swi zwi thi twu dhi dwu thu dhu` for すぃ ずぃ てぃ とぅ でぃ どぅ てゅ でゅ. See `CV_OTO_REFINEMENT.md`.
 
 ## Synthesis and sealing
 
@@ -66,11 +66,11 @@ python seal.py "$PRIVATE_ROOT"
 python reports.py "$PRIVATE_ROOT"
 ```
 
-The frequency files are generated on the working bank. The sealing step recreates the installable ZIP and verifies the extracted file bytes and oto entries. The source voicebank WAVs remain at their original pitch.
+The `--frequency-data` option generates fresh frequency files on the working bank from its current WAVs. The sealing step requires frequency files for pitched recordings, recreates the installable ZIP and verifies the extracted file bytes and oto entries. The source voicebank WAVs remain at their original pitch.
 
 ## Test in OpenUtau
 
-1. Choose **Tools → Install Singer**, select `kaidrix-voicebank.zip`, then open a supplied `.ustx` project. The sealed ZIP marks its file names as UTF-8, so the installer's default archive encoding works. If a ZIP made by another tool installs with garbled WAV names, see "Installing" in `CV_OTO_REFINEMENT.md`.
+1. Choose **Tools → Install Singer**, select `kaidrix-voicebank.zip`, and choose **UTF-8** as the archive filename encoding. The ZIP flags its Japanese entry names as UTF-8. OpenUtau 0.1.576 on Windows gives the dialog's explicit selection precedence over the flag, so choose UTF-8 even for a sealed archive. Then open a supplied `.ustx` project. See “Installing” in `CV_OTO_REFINEMENT.md`.
    After replacing WAVs inside an existing singer folder, run **Tools → Clear Cache** before rendering. OpenUtau names cached resampler output by file path and note settings, not by file content, so it can otherwise reuse audio rendered from the old WAVs.
 2. Select **Kaidrix** and **Default Phonemizer** on the track if your installation prompts for either. Choose **Classic** with the bundled **WORLDLINE** resampler, then render.
 3. Use the full coverage part to verify name resolution, then listen to vowels, quick CV transitions, repeated notes, pitch changes, and the melody. The A/B renders use identical notes and gain. Pay particular attention to pronunciation and the audio identified in the quality report.

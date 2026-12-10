@@ -318,18 +318,27 @@ def build_voicebank(bank_dir: Path, rows: list[dict]) -> dict:
     unmapped: list[str] = []
     folded: set[str] = set()
     for alias, group in sorted(groups.items()):
+        canonical = unicodedata.normalize("NFKC", alias).casefold()
+        ambiguous = canonical in AMBIGUOUS_ROMAJI
+        base_alias = f"review_{canonical}" if ambiguous else alias
         for idx, row in enumerate(sorted(group, key=_priority), 1):
             path = bank_dir / row["filename"]
-            primary = alias
-            if idx > 1 or primary.casefold() in folded:
+            primary = base_alias
+            occupied = primary.casefold() in folded or (ambiguous and primary in claimed_primary)
+            if idx > 1 or occupied:
                 i = max(2, idx)
-                primary = f"{alias}_alt{i}"
+                primary = f"{base_alias}_alt{i}"
                 while primary.casefold() in claimed_primary or primary.casefold() in folded:
                     i += 1
-                    primary = f"{alias}_alt{i}"
+                    primary = f"{base_alias}_alt{i}"
                 conflicts.append({"requested_alias": alias, "file": row["filename"], "assigned_alias": primary})
             if alias not in ROMAJI and not is_breath(alias):
                 unmapped.append(row["filename"])
+            kind = "recorded" if primary == alias else "alternate"
+            if is_breath(alias):
+                kind = "breath"
+            if ambiguous:
+                kind = "review"
             timing = make_oto(row, _inspect_wav(path)["duration_ms"] / 1000)
             with path.open("rb") as audio_file:
                 digest = hashlib.file_digest(audio_file, "sha256").hexdigest()
@@ -337,7 +346,7 @@ def build_voicebank(bank_dir: Path, rows: list[dict]) -> dict:
                 "filename": row["filename"],
                 "source_filename": row.get("source_filename", row["filename"]),
                 "primary_alias": primary,
-                "kind": "breath" if is_breath(alias) else ("alternate" if primary != alias else "recorded"),
+                "kind": kind,
                 "status": row.get("status"),
                 "sha256": digest,
                 **asdict(timing),
@@ -428,6 +437,7 @@ def _write_readme(bank_dir: Path, entries: dict, coverage: dict) -> None:
         "**dhi**, **dhu**, **dwu** for すぃ, ずぃ, てぃ, とぅ, てゅ, でぃ, でゅ, どぅ. The spellings **si**, **zi**, **ti**, "
         "**tu**, **di**, **du**, **tyu** and **dyu** mean different syllables in different romanization systems, "
         "so they are not aliases and a note that uses one shows as missing. Use hiragana or an IME spelling instead. "
+        "A recording named with an ambiguous spelling is listed in `alias-map.json` under a review alias. "
         "A breath can be entered as 息, **br**, or **breath** when available.\n\n"
         "## Timing\n\n"
         "The UTF-8 oto columns are alias, offset, fixed consonant, cutoff, preutterance, and overlap. "

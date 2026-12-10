@@ -2,6 +2,7 @@
 // does, and render USTX projects through the real phonemizer/renderer/wavtool path.
 using System;
 using System.Collections.Concurrent;
+using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
@@ -28,19 +29,24 @@ class Pump : SynchronizationContext {
 
 class Counter : ICmdSubscriber {
     public int Phonemized;
+    public int Errors;
     public void OnNext(UCommand cmd, bool isUndo) {
         if (cmd is PhonemizedNotification) Interlocked.Increment(ref Phonemized);
-        if (cmd is ErrorMessageNotification e) Console.Error.WriteLine("ERROR: " + e.message + " " + e.e);
+        if (cmd is ErrorMessageNotification e) {
+            Interlocked.Increment(ref Errors);
+            Console.Error.WriteLine("ERROR: " + e.message + " " + e.e);
+        }
     }
 }
 
 static class Program {
     static int Main(string[] args) {
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
-        if (args[0] == "decode") return Decode(args[1], args.Length > 2 ? args[2] : "shift_jis");
-        if (args[0] == "render") return Render(args[1], args[2]);
-        if (args[0] == "install") return Install(args[1], args[2], args.Length > 3 ? args[3] : "shift_jis", args.Length > 4 ? args[4] : "shift_jis");
-        if (args[0] == "check") return Check();
+        if (args.Length >= 2 && args[0] == "decode") return Decode(args[1], args.Length > 2 ? args[2] : "utf-8");
+        if (args.Length == 3 && args[0] == "render") return Render(args[1], args[2]);
+        if (args.Length >= 3 && args[0] == "install") return Install(args[1], args[2], args.Length > 3 ? args[3] : "utf-8", args.Length > 4 ? args[4] : "utf-8");
+        if (args.Length == 1 && args[0] == "check") return Check();
+        Console.Error.WriteLine("Usage: decode <zip> [encoding] | render <ustx> <wav> | install <zip> <directory> [filename-encoding] [text-encoding] | check");
         return 2;
     }
 
@@ -52,7 +58,7 @@ static class Program {
         return 0;
     }
 
-    // VoicebankInstaller with the encodings the install dialog would pass (default Shift_JIS/Shift_JIS).
+    // Invoke the actual installer with the caller's selected encodings.
     static int Install(string zip, string basePath, string archiveEnc, string textEnc) {
         var inst = new VoicebankInstaller(basePath, (p, s) => { }, Encoding.GetEncoding(archiveEnc), Encoding.GetEncoding(textEnc));
         inst.Install(zip, "utau");
@@ -63,7 +69,10 @@ static class Program {
     static int Check() {
         SingerManager.Inst.Initialize();
         SingerManager.Inst.InitializationTask.Wait();
+        int singers = 0;
+        int errors = 0;
         foreach (var s in SingerManager.Inst.Singers.Values.OfType<ClassicSinger>()) {
+            singers++;
             s.EnsureLoaded();
             var otos = s.Otos.ToList();
             int missing = otos.Count(o => !System.IO.File.Exists(o.File));
@@ -74,8 +83,10 @@ static class Program {
             checker.Check();
             Console.WriteLine($"  error checker: {checker.Errors.Count} errors, {checker.Infos.Count} infos");
             foreach (var e in checker.Errors.Take(3)) Console.WriteLine("  " + e);
+            errors += missing + s.Errors.Count + checker.Errors.Count;
+            if (!s.Found || !s.Loaded || otos.Count == 0) errors++;
         }
-        return 0;
+        return singers > 0 && errors == 0 ? 0 : 1;
     }
 
     static int Render(string ustx, string outWav) {
@@ -88,7 +99,6 @@ static class Program {
         DocManager.Inst.PostOnUIThread = a => pump.Post(_ => a(), null);
         var counter = new Counter();
         DocManager.Inst.AddSubscriber(counter);
-        pump.RunUntil(() => SingerManager.Inst.Singers.Count > 0 || true, TimeSpan.FromSeconds(5));
         Console.Error.WriteLine("singers: " + string.Join(" | ", SingerManager.Inst.Singers.Keys));
         var project = OpenUtau.Core.Format.Formats.ReadProject(new[] { ustx });
         DocManager.Inst.ExecuteCmd(new LoadProjectNotification(project));
@@ -96,6 +106,10 @@ static class Program {
         counter.Phonemized = 0;
         project.ValidateFull();
         var voiceParts = project.parts.OfType<UVoicePart>().Where(p => p.notes.Count > 0).ToList();
+        if (voiceParts.Count == 0) {
+            Console.Error.WriteLine("Project contains no voice notes.");
+            return 1;
+        }
         int last = -1; var stableSince = DateTime.UtcNow;
         pump.RunUntil(() => {
             int n = counter.Phonemized;
@@ -107,8 +121,20 @@ static class Program {
         int phon = project.parts.OfType<UVoicePart>().Sum(p => p.phonemes.Count);
         int missing = project.parts.OfType<UVoicePart>().Sum(p => p.phonemes.Count(ph => ph.Error || ph.oto == null));
         Console.Error.WriteLine($"parts {parts}, phonemes {phon}, phonemes without oto {missing}");
-        var task = PlaybackManager.Inst.RenderMixdown(project, outWav);
-        pump.RunUntil(() => task.IsCompleted, TimeSpan.FromMinutes(30));
+        if (phon == 0 || missing != 0 || counter.Errors != 0) return 1;
+        var temporaryWav = Path.ChangeExtension(outWav, $"{Guid.NewGuid():N}.wav");
+        try {
+            var task = PlaybackManager.Inst.RenderMixdown(project, temporaryWav);
+            pump.RunUntil(() => task.IsCompleted, TimeSpan.FromMinutes(30));
+            task.GetAwaiter().GetResult();
+            if (counter.Errors != 0 || !File.Exists(temporaryWav) || new FileInfo(temporaryWav).Length <= 44) {
+                Console.Error.WriteLine("No successful render was produced.");
+                return 1;
+            }
+            File.Move(temporaryWav, outWav, overwrite: true);
+        } finally {
+            File.Delete(temporaryWav);
+        }
         Console.Error.WriteLine("rendered " + outWav);
         // Placement report: what OpenUtau actually did with each phoneme.
         var ta = project.timeAxis;

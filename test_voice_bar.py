@@ -14,6 +14,7 @@ import numpy as np
 from scipy import signal
 
 from audio_analysis import _voice_bar_release, analyze
+from fixture_matrix import build
 import synthetic_voice as sv
 from voicebank import make_oto
 
@@ -55,6 +56,18 @@ class VoiceBarTests(unittest.TestCase):
                 # The consonant precedes the beat instead of starting on it.
                 self.assertGreater(oto.preutterance_ms, 1000 * bar)
 
+    def test_voiced_fricative_family_puts_the_vowel_after_the_voice_bar(self):
+        quiet_bar = self.fixture("a", 0.15, frication=True)
+        row = analyze(quiet_bar, "ゔぁ")
+        self.assertAlmostEqual(row["vowel_onset_s"], VOWEL_AT, delta=0.035)
+        # The matrix fixture's voice bar is only about 4 dB below the vowel.
+        # Its midband rise must mark the release even when the level test cannot.
+        _, audio, consonant, vowel = build("voiced-fricative-long", 250)
+        row = analyze(sv.write(self.path, audio), "ゔぁ")
+        self.assertEqual(row["phoneme_family"], "fricative")
+        self.assertAlmostEqual(row["vowel_onset_s"], vowel, delta=0.035)
+        self.assertLess(row["consonant_onset_s"], consonant + 0.03)
+
     def test_prevoiced_stop_with_back_vowel(self):
         # Voice-band levels (dB, 10 ms frames) of a prevoiced /do/: an 80 ms bar
         # about 9 dB under the vowel, then the release. A back vowel is weak in
@@ -62,10 +75,22 @@ class VoiceBarTests(unittest.TestCase):
         # the overall level step must.
         db = np.array([-36, -33, -32, -31, -30, -31, -30, -30, -28, -23, -20, -19, -19, -19] + [-20] * 30, float)
         voiced = np.ones(len(db), bool)
-        self.assertEqual(_voice_bar_release(db, voiced, 0, len(db), -22.3, 30), 9)
+        self.assertEqual(_voice_bar_release(db, voiced, 0, -22.3, 30, 0.01), 9)
         # Without a sustained bar (an ordinary 20 ms attack) nothing moves.
         attack = np.array([-33, -27, -21] + [-20] * 40, float)
-        self.assertEqual(_voice_bar_release(attack, np.ones(len(attack), bool), 0, len(attack), -22.0, 30), 0)
+        self.assertEqual(_voice_bar_release(attack, np.ones(len(attack), bool), 0, -22.0, 30, 0.01), 0)
+
+    def test_voice_bar_and_plateau_duration_follow_frame_spacing(self):
+        for hop, bar_frames, plateau_frames in ((0.005, 8, 6), (0.010, 4, 3), (0.020, 2, 2)):
+            for bar, plateau, expected in (
+                (bar_frames - 1, plateau_frames, 0),
+                (bar_frames, plateau_frames - 1, 0),
+                (bar_frames, plateau_frames, bar_frames),
+            ):
+                with self.subTest(hop=hop, bar=bar, plateau=plateau):
+                    db = np.array([-35] * bar + [-20] * plateau + [-35] * 4)
+                    voiced = np.ones(len(db), dtype=bool)
+                    self.assertEqual(_voice_bar_release(db, voiced, 0, -20, len(db), hop), expected)
 
     def test_plain_vowel_attack_is_not_moved(self):
         for alias in ("ご", "ざ"):

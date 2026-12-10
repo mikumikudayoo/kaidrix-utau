@@ -4,13 +4,14 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import yaml
 from scipy.io import wavfile
 
 from synthesis import (
-    FRQ_HEADER, HOP, RATE, Worldline, frequency_path, is_unpitched, make_frequency_data, make_tests,
+    FRQ_HEADER, HOP, RATE, Worldline, frequency_amplitude, frequency_path, is_unpitched, make_frequency_data, make_tests,
     parse_freq, pitched_wavs, read_audio, read_oto, render_section, verify_frequency_source,
 )
 
@@ -34,8 +35,21 @@ class SynthesisTest(unittest.TestCase):
             for part in project["voice_parts"]:
                 for note in part["notes"]:
                     self.assertEqual(len(note["pitch"]["data"]), 2)
-                    self.assertIn("snap_first", note["pitch"])
+                    self.assertIs(note["pitch"]["snap_first"], False)
                     self.assertEqual(note["vibrato"]["length"], 0)
+
+    def test_decode_cache_follows_wav_bytes_with_unchanged_metadata(self):
+        with TemporaryDirectory() as folder:
+            wav = Path(folder) / "test.wav"
+            original = np.full(RATE, 1000, dtype=np.int16)
+            changed = np.full(RATE, -1000, dtype=np.int16)
+            wavfile.write(wav, RATE, original)
+            unmodified = wav.stat()
+            before = read_audio(wav)
+            wavfile.write(wav, RATE, changed)
+            with patch.object(Path, "stat", return_value=unmodified):
+                after = read_audio(wav)
+            np.testing.assert_array_equal(after, -before)
 
     def test_frequency_format_detects_malformed_data(self):
         frame = np.array([[250, 1000], [0, 36]], dtype="<f8").tobytes()
@@ -44,6 +58,38 @@ class SynthesisTest(unittest.TestCase):
         self.assertEqual((hop, mean, values.shape), (HOP, 250, (2, 2)))
         with self.assertRaisesRegex(ValueError, "length"):
             parse_freq(raw[:-1])
+
+    def test_frequency_generation_replaces_stale_frq_with_same_amplitudes(self):
+        class TestEngine:
+            def f0(self, audio):
+                frequencies = np.fft.rfftfreq(audio.size, 1 / RATE)
+                peak = frequencies[np.argmax(np.abs(np.fft.rfft(audio)))]
+                return np.full(audio.size // HOP - 1, peak, dtype=float)
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            wav = root / "あ.wav"
+            pcm = np.rint(6000 * np.sin(2 * np.pi * 250 * np.arange(RATE) / RATE)).astype(np.int16)
+            wavfile.write(wav, RATE, pcm)
+            (root / "oto.ini").write_text("あ.wav=あ,0,10,-500,5,2\n", encoding="utf-8")
+            aliases = read_oto(root)
+            engine = TestEngine()
+            make_frequency_data(engine, aliases)
+            frq = frequency_path(wav)
+            stale = frq.read_bytes()
+            _, old_pitch, _ = parse_freq(stale)
+            self.assertEqual(old_pitch, 250)
+            old_stat = wav.stat()
+            old_audio = read_audio(wav)
+
+            wavfile.write(wav, RATE, np.abs(pcm))
+            os.utime(wav, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+            self.assertEqual(wav.stat().st_size, old_stat.st_size)
+            np.testing.assert_array_equal(frequency_amplitude(read_audio(wav)), frequency_amplitude(old_audio))
+            verify_frequency_source(stale, read_audio(wav))
+            make_frequency_data(engine, aliases)
+            _, new_pitch, _ = parse_freq(frq.read_bytes())
+            self.assertEqual(new_pitch, 500)
 
     def test_unpitched_aliases_match_breath_and_geminate_labels(self):
         for alias in ("息", "br", "breath", "ぶれす", "inhale", "っ", "cl", "っ_alt2", "息_alt3"):

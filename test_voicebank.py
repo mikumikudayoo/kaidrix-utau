@@ -68,6 +68,28 @@ class VoicebankTests(unittest.TestCase):
             self.assertEqual(result["coverage"]["equivalent_aliases"], {"ぢ": "じ", "づ": "ず"})
             self.assertEqual(len(result["coverage"]["alias_conflicts"]), 1)
 
+    def test_ambiguous_source_labels_keep_their_wavs_under_review_aliases(self):
+        with tempfile.TemporaryDirectory() as folder:
+            bank = Path(folder)
+            labels = ("ti", "ZI", "\uff44\uff49", "review_ti", "\u3066\u3043")
+            rows = [sample(f"{label}.wav", label) for label in labels]
+            for row in rows:
+                wav_fixture(bank, row["filename"])
+            original = {path.name: path.read_bytes() for path in bank.glob("*.wav")}
+            result = build_voicebank(bank, rows)
+
+            aliases = validate_voicebank(bank)["aliases"]
+            self.assertEqual(aliases["review_ti"], "review_ti.wav")
+            review_aliases = {"review_ti_alt2": "ti.wav", "review_zi": "ZI.wav", "review_di": "\uff44\uff49.wav"}
+            for alias, filename in review_aliases.items():
+                self.assertEqual(aliases[alias], filename)
+                self.assertEqual(result["aliases"][alias]["kind"], "review")
+            for label in labels[:3]:
+                self.assertNotIn(label, aliases)
+                self.assertIn(f"{label}.wav", result["coverage"]["unmapped_recordings"])
+            self.assertEqual(aliases["thi"], "\u3066\u3043.wav")
+            self.assertEqual({path.name: path.read_bytes() for path in bank.glob("*.wav")}, original)
+
     def test_signed_cutoff_and_overlap_and_corrupt_reference(self):
         with tempfile.TemporaryDirectory() as folder:
             bank = Path(folder)

@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -19,12 +20,17 @@ class PreservationTests(unittest.TestCase):
             wavfile.write(sample, 44100, np.arange(600, dtype=np.int16))
             root = base / "private"
             first = preserve(source, root)["files"][0]
-            wavfile.write(sample, 44100, np.arange(700, dtype=np.int16))
+            before = sample.stat()
+            wavfile.write(sample, 44100, -np.arange(600, dtype=np.int16))
+            os.utime(sample, ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.assertEqual(sample.stat().st_size, before.st_size)
+            self.assertEqual(sample.stat().st_mtime_ns, before.st_mtime_ns)
             second = preserve(source, root)["files"][0]
             self.assertNotEqual(first["sha256"], second["sha256"])
             original = root / first["original"]
             self.assertEqual(checksum(original), first["sha256"])
             self.assertEqual(original.stat().st_mode & 0o222, 0)
+            self.assertEqual(checksum(root / second["working"]), second["sha256"])
 
     def test_nfc_collision_and_duplicate_pcm(self):
         with TemporaryDirectory() as temporary:

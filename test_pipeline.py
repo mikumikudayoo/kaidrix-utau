@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -148,6 +149,31 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(measured.get("status"), after[name].get("status"), name)
             self.assertEqual(measured.get("processed_sha256"), after[name].get("processed_sha256"), name)
 
+    def test_changed_wav_contents_at_same_path_invalidate_build_cache(self):
+        base = Path(self.temp.name) / "replacement-cache"
+        source = base / "source"
+        source.mkdir(parents=True)
+        take = source / "あ.wav"
+        root = base / "private"
+        args = argparse.Namespace(source=source, root=root, inventory=None, config=self.config,
+                                  jobs=1, skip_plots=True)
+        sv.write(take, sv.take(2.7, 247, np.random.default_rng(7)))
+        initial_stat = take.stat()
+        build(args)
+        measurements = root / "deliverables" / "sample-analysis.json"
+        before, = json.loads(measurements.read_text(encoding="utf-8"))
+
+        sv.write(take, sv.take(2.7, 300, np.random.default_rng(7)))
+        os.utime(take, ns=(initial_stat.st_atime_ns, initial_stat.st_mtime_ns))
+        self.assertEqual(take.stat().st_size, initial_stat.st_size)
+        self.assertEqual(take.stat().st_mtime_ns, initial_stat.st_mtime_ns)
+        build(args)
+        after, = json.loads(measurements.read_text(encoding="utf-8"))
+        self.assertNotEqual(before["sha256"], after["sha256"])
+        self.assertNotEqual(before["processed_sha256"], after["processed_sha256"])
+        self.assertAlmostEqual(before["median_f0_hz"], 247, delta=3)
+        self.assertAlmostEqual(after["median_f0_hz"], 300, delta=3)
+
     def test_corrupt_riff_and_truncated_pcm_are_retained_but_excluded(self):
         base = Path(self.temp.name) / "malformed"
         source = base / "source"
@@ -241,16 +267,24 @@ class BuildTests(unittest.TestCase):
         overrides = Path(self.temp.name) / "bad-overrides.json"
         complete = {"sha256": "a" * 64, "timing": {"vowel_onset_s": 0.5}, "reason": "r", "evidence": "e",
                     "confidence": "low", "needs_human_review": True}
-        for entry in ({"sha256": "a" * 64, "timing": {"vowel_onset_s": 0.5}},
+        for entry in (None,
+                      {"sha256": "a" * 64, "timing": {"vowel_onset_s": 0.5}},
+                      complete | {"sha256": "not-a-digest"},
                       complete | {"confidence": "certain"},
                       {k: v for k, v in complete.items() if k != "needs_human_review"},
                       complete | {"needs_human_review": "yes"},
+                      complete | {"timing": {"vowel_onset_s": True}},
+                      complete | {"previous": {"vowel_onset_s": "0.4"}},
                       complete | {"previous": {"stable_start_s": 0.4}}):
             overrides.write_text(json.dumps({"schema": 1, "overrides": {"い.wav": entry}}), encoding="utf-8")
             with self.assertRaises(ConfigurationError):
                 load_private_overrides(overrides)
         overrides.write_text(json.dumps({"schema": 1, "overrides": {"い.wav": complete}}), encoding="utf-8")
         self.assertIn("い.wav", load_private_overrides(overrides))
+        overrides.write_text(json.dumps({"schema": 1, "overrides": {"が.wav": complete, "か\u3099.wav": complete}}),
+                             encoding="utf-8")
+        with self.assertRaisesRegex(ConfigurationError, "collide"):
+            load_private_overrides(overrides)
 
     def test_seal_accepts_frequency_files_for_pitched_wavs_only(self):
         root = Path(self.temp.name) / "seal"

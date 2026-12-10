@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from math import gcd
+from math import ceil, gcd
 from pathlib import Path
 import re
 import struct
@@ -452,7 +452,7 @@ def _onset_stop_bridge(features, onset_frame, vowel_frame, high_floor, burst, ho
     return onset_frame
 
 
-def _voice_bar_release(db, voiced, v_start, v_end, voice_reference, search_end):
+def _voice_bar_release(db, voiced, v_start, voice_reference, search_end, hop):
     """Return the frame where a voiced obstruent's low-level voice bar ends.
 
     Prevoiced /g d b/, voiced /z/ and /dz/ carry periodic energy 10-20 dB under
@@ -466,11 +466,12 @@ def _voice_bar_release(db, voiced, v_start, v_end, voice_reference, search_end):
     bar = 0
     while bar < len(low) and low[bar] and voiced[v_start + bar]:
         bar += 1
-    if bar < 4:
+    if bar * hop < 0.040:
         return v_start
     near = db[v_start + bar : search_end] >= voice_reference - 4
-    for i in range(len(near) - 2):
-        if near[i : i + 3].all():
+    plateau_frames = max(1, ceil(0.030 / hop))
+    for i in range(len(near) - plateau_frames + 1):
+        if near[i : i + plateau_frames].all():
             return v_start + bar + i
     return v_start
 
@@ -500,30 +501,31 @@ def _timing(features, shape, duration, cfg):
         if extra_voiced:
             flags.append("separate_voiced_segments")
         vowel_frame = v_start
-        # Pitch can start in the resonant consonant for a nasal, glide or voiced stop.
+        voice_family = shape.removeprefix("palatalized_")
+        search_s = cfg.voiced_consonant_search_s + (0.06 if shape.startswith("palatalized") else 0.0)
+        search_end = min(v_end, v_start + round(search_s / hop))
+        # Pitch can begin in a resonant consonant or a voiced obstruent.
         # Search for a sustained increase in midband/formant energy before its vowel plateau.
-        if shape.endswith(("nasal", "approximant", "plosive", "affricate")) and shape != "moraic_nasal":
+        if voice_family in {"nasal", "approximant", "plosive", "affricate", "fricative"}:
             db_mid = ndimage.median_filter(features["db_mid"], size=3, mode="nearest")
             mark_start = min(v_end - 1, v_start + round(0.11 / hop))
             mark_end = min(v_end, max(mark_start + 1, v_start + round(0.38 / hop)))
             typical_mid = float(np.percentile(db_mid[mark_start:mark_end], 50))
-            search_s = cfg.voiced_consonant_search_s + (0.06 if shape.startswith("palatalized") else 0.0)
-            search_end = min(v_end, v_start + round(search_s / hop))
             hits = _groups(
                 (db_mid[v_start:search_end] >= typical_mid - 7)
                 & (db[v_start:search_end] >= voice_reference - 10),
                 1,
             )
             if hits and db_mid[v_start] < typical_mid - 5:
-                plausible = [g for g in hits if g[1] - g[0] >= 3]
+                plateau_frames = max(1, ceil(0.030 / hop))
+                plausible = [g for g in hits if g[1] - g[0] >= plateau_frames]
                 if plausible:
                     vowel_frame = v_start + plausible[0][0]
-            if shape.split("_")[-1] in {"plosive", "affricate", "fricative"}:
-                vowel_frame = max(vowel_frame, _voice_bar_release(db, voiced, v_start, v_end, voice_reference, search_end))
+        if voice_family in {"plosive", "affricate", "fricative"}:
+            vowel_frame = max(vowel_frame, _voice_bar_release(db, voiced, v_start, voice_reference, search_end, hop))
         vowel = max(0.0, times[vowel_frame] - hop * 0.5)
         onset_frame = min(v_start, vowel_frame)
         if shape not in {"vowel", "moraic_nasal"}:
-            voice_family = shape.split("_")[-1]
             lookback, gap = {
                 "fricative": (0.43, 0.075), "affricate": (0.38, 0.070),
                 "plosive": (0.25, 0.050), "nasal": (0.20, 0.045),
@@ -797,7 +799,7 @@ def _pitch_metrics(features, pitch_mask, voiced_mask, primary, shape, cfg):
     times, f0 = features["times"], features["f0"]
     flags = []
     result = dict.fromkeys((
-        "median_f0_hz", "closest_note", "cents_from_c4", "pitch_p90_p10_cents",
+        "median_f0_hz", "minimum_stable_f0_hz", "closest_note", "cents_from_c4", "pitch_p90_p10_cents",
         "pitch_mad_cents", "pitch_drift_cents", "pitch_slope_cents_per_s",
         "largest_pitch_change_cents", "octave_disagreement_pct", "pitch_crosscheck_error_pct",
         "pitch_crosscheck_median_abs_cents",
@@ -825,6 +827,7 @@ def _pitch_metrics(features, pitch_mask, voiced_mask, primary, shape, cfg):
     span = float(np.percentile(cents, 90) - np.percentile(cents, 10))
     result.update(
         median_f0_hz=median,
+        minimum_stable_f0_hz=float(np.min(pitch)),
         closest_note=f"{names[note_midi % 12]}{note_midi // 12 - 1}",
         cents_from_c4=float(1200 * np.log2(median / ref)),
         pitch_p90_p10_cents=span,

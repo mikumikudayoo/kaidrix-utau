@@ -19,7 +19,7 @@ Classic OpenUtau rendering puts `offset + preutterance` on the note start, so th
 
 **Fix (`audio_analysis.py`):**
 - The voiced-consonant search lasts 0.30 s.
-- For plosives and affricates, `_voice_bar_release` moves the vowel landmark to the end of a voice bar: at least 40 ms below the vowel level by more than 7 dB, ending when the level is within 4 dB of the vowel for three frames. The 40 ms minimum leaves ordinary 20–30 ms vowel attacks alone.
+- For plosives, affricates and fricatives, `_voice_bar_release` can move the vowel landmark to the end of a voice bar. It looks for at least 40 ms more than 7 dB below the vowel, followed by a level within 4 dB of the vowel for approximately 30 ms. The calculation uses the configured analysis hop. The 40 ms minimum leaves ordinary 20–30 ms vowel attacks alone.
 
 **Validation:**
 - Synthetic tests in `test_voice_bar.py`. The /z/ fixture reproduces the old 165 ms error and fails on the previous code.
@@ -35,16 +35,16 @@ Classic OpenUtau rendering puts `offset + preutterance` on the note start, so th
 **Defect:** some takes carry low-frequency noise (handling, desk, breath on the microphone) below the voice's fundamental, at about the same level as the voice band. The recording itself sounds close to normal, but Worldline's analysis treats the rumble as part of the voice. The resynthesized vowel then comes out aperiodic: in a real corpus, sustained renders of the affected takes measured a harmonics-to-noise ratio near 0 dB, against about 20–30 dB for clean takes. High-passing the rendered output does not repair it; the source has to be clean before resynthesis.
 
 **Fix (`restoration.py`, `_subfundamental_highpass`):**
-- Measure, over the stable vowel, the level from 20 Hz to the cutoff relative to the level above it. The cutoff is 120 Hz or half the median F0, whichever is lower.
-- Act only when the voice F0 is at least 200 Hz (so the cutoff stays well below the first harmonic), the stable vowel lasts at least 0.14 s, and the relative level is above −12 dB.
-- Apply a 4th-order zero-phase Butterworth high-pass, and keep it only if the voice band (0.8 × F0 to 8 kHz) changes by at most 0.1 dB.
-- Breath samples are never filtered. The action, cutoff and voice-band change are reported per sample.
+- Measure the power from 20 Hz to the cutoff relative to the voice band during the measured stable vowel. Use the smaller of 120 Hz and half the lowest reliable F0 measured in that interval.
+- Act only when that F0 is at least 200 Hz, the stable vowel lasts at least 0.14 s, and the relative level is at least −6 dB.
+- Crossfade a 4th-order zero-phase Butterworth high-pass within the stable vowel. Keep it only if the power in the voice band (0.8 × F0 to 8 kHz) changes by at most 0.05 dB. Compute power ratios using 10 log₁₀.
+- The high-pass leaves the consonant, vowel attack and later tail dry. Breath samples are always dry. The action, cutoff and voice-band change are reported per sample.
 
-**Validation:** `SubfundamentalRumbleTests` in `test_restoration.py` and the rumble rows of the fixture matrix: strong rumble under a 250 Hz voice is reduced by about 30 dB with no measurable voice-band change; weak rumble, and any rumble under a 150 Hz voice, are left alone.
+**Validation:** `SubfundamentalRumbleTests` in `test_restoration.py` and the rumble rows of the fixture matrix. Strong rumble under a 250 Hz voice fell by about 31 dB within the stable vowel with a voice-band change below 0.001 dB. Weak rumble and rumble under a 150 Hz voice are left alone. The regression also checks a 110 Hz prevoice and a 150 Hz tail around a higher-pitched stable vowel.
 
 ## USTX notes need pitch and vibrato
 
-OpenUtau 0.1.539 dereferences `note.pitch` and `note.vibrato` while validating a loaded project. A USTX note without them fails to load with a NullReferenceException. `synthesis.write_ustx` now writes both, with a 10 ms snap at the note start and vibrato length 0, so test projects add no portamento or vibrato of their own.
+OpenUtau dereferences `note.pitch` and `note.vibrato` while validating a loaded project. A USTX note without them fails to load with a `NullReferenceException`. `synthesis.write_ustx` writes both blocks with flat pitch points, `snap_first: false`, and zero vibrato. This also keeps adjacent notes of different pitches flat after project validation.
 
 ## Private per-recording overrides
 
@@ -62,17 +62,17 @@ Kunrei and IME romaji read `si zi ti tu tyu di du dyu` as し じ ち つ ちゅ
 The bank:
 
 - uses IME spellings, which are unique: `swi zwi thi twu thu dhi dhu dwu`;
-- leaves the ambiguous spellings out, so OpenUtau reports them as missing;
+- leaves the ambiguous spellings out, so OpenUtau reports them as missing. Literal source filenames using those spellings receive `review_*` aliases and remain unmapped pending human review;
 - keeps hiragana for every recorded syllable.
 
 ## Installing: archive name encoding
 
-OpenUtau 0.1.539 installs a ZIP with SharpCompress and forces the encoding chosen in its install dialog (Shift_JIS by default) for entry names, except where an entry sets ZIP flag bit 11, which marks its name as UTF-8. Consequences:
+Choose **UTF-8** as the archive filename encoding when installing this ZIP. `seal.py` writes fixed timestamps and uses the same UTF-8 flag behavior as the earlier packager. The installer behavior differs by version:
 
-- A ZIP whose Japanese names are stored as UTF-8 **without** bit 11 installs with garbled names: most entries lose their `.wav` extension, every oto line reports a missing sound file, and the voicebank checker reports invalid oto entries. Choosing UTF-8 as the archive encoding in the dialog, or extracting with a tool told to use UTF-8, installs it correctly.
-- A ZIP with bit 11 set installs correctly at the default setting. `seal.py` writes UTF-8-flagged entries with fixed timestamps.
+- OpenUtau 0.1.539 with SharpCompress 0.36.0 reads flag bit 11 before applying the filename encoding selected in the dialog.
+- OpenUtau 0.1.576 with SharpCompress 0.48.1 honors the dialog's forced filename encoding first. Selecting Shift_JIS can garble UTF-8 entry names even when both ZIP headers set bit 11. Selecting UTF-8 preserves the WAV paths. Missing WAVs can also produce `Invalid oto format` in the singer checker.
 
-ASCII-only file names (for example romaji `.wav` names, with hiragana kept as oto aliases) avoid the issue entirely. The cost: the folder no longer matches the recording script by eye, every rename has to be carried through oto.ini, manifests and overrides, and romaji names reintroduce the spelling ambiguity described above. With UTF-8 flags set, Japanese names install correctly with OpenUtau, Info-ZIP `unzip`, libarchive (`bsdtar` in a UTF-8 locale), 7-Zip and Python's `zipfile`, so the bank keeps them.
+The bank keeps its Japanese sample filenames. Extraction with a ZIP tool that honors UTF-8 flags is also supported. A missing-path error alone cannot establish which encoding was selected for an earlier installation.
 
 ## OpenUtau render cache
 
@@ -88,7 +88,7 @@ Results of `compare` between the merged main branch before this change and this 
 |---|---|---|
 | long voiced fricative (150 ms), F0 150 / 250 / 400 | +145 / +155 / +155 | −5 / −5 / −5 |
 | every other onset fixture, every F0 (33 cases) | −5 | −5 |
-| rumble at the voice-band level, 250 Hz voice | not filtered | −31 dB rumble, voice band unchanged |
+| rumble at the voice-band level, 250 Hz voice | not filtered | −31 dB rumble over the stable vowel, voice band unchanged |
 | weaker rumble, or a 150 Hz voice | not filtered | not filtered |
 
 The fixtures are simple source-filter models. They check landmark logic and filter guards, not how a particular voice sounds.

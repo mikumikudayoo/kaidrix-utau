@@ -28,7 +28,7 @@ python synthesis.py \
   --ab-alias あ --ab-alias な --ab-alias ぱ --ab-alias し --ab-alias ちょ --ab-alias きょ
 ```
 
-The optional original-bank directory uses untouched WAV contents with a matching oto. Omit this argument for processed-bank-only tests. The optional analysis JSON adds frequency cross-checks. Add `--refresh-frequency` to rebuild all FRQ files after changing frequency-analysis settings. The measured outputs and per-note diagnostics are in `render-report.json`.
+The optional original-bank directory uses untouched WAV contents with a matching oto. Omit this argument for processed-bank-only tests. The optional analysis JSON adds frequency cross-checks. `--frequency-data` always generates fresh FRQ files from the selected WAVs. `--refresh-frequency` is an alias for the same option. FREQ0003 stores an amplitude envelope but has no source checksum, so regenerate frequency files after replacing audio. The measured outputs and per-note diagnostics are in `render-report.json`.
 
 The native round-trip fixture can be reproduced with `KAIDRIX_TEST_WORLDLINE=./libworldline.so python -m unittest test_synthesis -v` from the tools directory.
 

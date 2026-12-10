@@ -6,6 +6,7 @@ import argparse
 import copy
 import ctypes as C
 import hashlib
+import io
 import json
 import math
 import platform
@@ -14,6 +15,7 @@ import struct
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 import yaml
@@ -123,9 +125,8 @@ def primary_aliases(aliases: dict[str, Oto]) -> list[str]:
 
 
 @lru_cache(maxsize=192)
-def decode(path: Path, size: int, modified_ns: int, changed_ns: int, inode: int) -> np.ndarray:
-    # The stat fields invalidate cached PCM when a replacement preserves its mtime.
-    rate, raw = wavfile.read(path)
+def decode(path: Path, content: bytes) -> np.ndarray:
+    rate, raw = wavfile.read(io.BytesIO(content))
     if raw.ndim > 1:
         raw = raw[:, 0]  # OpenUtau's ToMono(1, 0)
     data = raw.astype(np.float64)
@@ -143,8 +144,7 @@ def decode(path: Path, size: int, modified_ns: int, changed_ns: int, inode: int)
 
 
 def read_audio(path: Path) -> np.ndarray:
-    stat = path.stat()
-    return decode(path, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)
+    return decode(path, path.read_bytes())
 
 
 @lru_cache(maxsize=32)
@@ -195,6 +195,7 @@ def frequency_amplitude(audio: np.ndarray) -> np.ndarray:
 
 
 def verify_frequency_source(raw: bytes, audio: np.ndarray) -> tuple[int, float, np.ndarray]:
+    """Check FREQ0003 structure and amplitude consistency with the WAV."""
     hop, mean, values = parse_freq(raw)
     amplitude = frequency_amplitude(audio)
     if values.shape[0] != amplitude.size or not np.allclose(
@@ -276,7 +277,7 @@ class Worldline:
 
 
 def make_frequency_data(
-    engine: Worldline, aliases: dict[str, Oto], refresh: bool = False,
+    engine: Worldline, aliases: dict[str, Oto],
     analysis: dict[str, dict] | None = None,
 ) -> list[dict]:
     by_wav: dict[Path, list[str]] = {}
@@ -287,48 +288,49 @@ def make_frequency_data(
         if any(is_unpitched(alias) for alias in labels):
             continue
         path = frequency_path(wav)
-        audio = read_audio(wav)
+        source_bytes = wav.read_bytes()
+        audio = decode(wav, source_bytes)
         row = (analysis or {}).get(wav.name, {})
         reference = row.get("median_f0_hz")
         highpass = min(150, max(50, round(reference * 0.65))) if reference else 150
-        verified = None
-        if not refresh:
-            try:
-                source_stat = wav.stat()
-                if path.stat().st_mtime_ns > max(source_stat.st_mtime_ns, source_stat.st_ctime_ns):
-                    verified = verify_frequency_source(path.read_bytes(), audio)
-            except (OSError, ValueError):
-                pass
-        if verified is None:
-            filtered = sosfiltfilt(pitch_filter(highpass), audio)
-            pitch = engine.f0(filtered)
-            centers = np.arange(pitch.size) * HOP
-            radius = RATE // 100
-            left = np.clip(centers - radius, 0, filtered.size)
-            right = np.clip(centers + radius, 0, filtered.size)
-            energy = np.r_[0.0, np.cumsum(filtered ** 2)]
-            local_rms = np.sqrt(np.maximum(
-                (energy[right] - energy[left]) / np.maximum(right - left, 1), 0,
-            ))
-            threshold = 0.015 * np.percentile(local_rms, 90)
-            pitch[local_rms < max(threshold, 1e-6)] = 0.0
-            if not np.count_nonzero(pitch):
-                result.append({"wav": wav.name, "status": "no voiced frames"})
-                path.unlink(missing_ok=True)
-                continue
-            amplitude = frequency_amplitude(audio)
-            if len(amplitude) != len(pitch):
-                raise ValueError(f"Pinned Worldline returned an unexpected pitch frame count: {wav.name}")
-            average_f0 = float(pitch[pitch > 0].mean())
-            payload = (
-                FRQ_HEADER.pack(b"FREQ0003", HOP, average_f0, bytes(16), pitch.size)
-                + np.column_stack((pitch, amplitude)).astype("<f8").tobytes()
-            )
-            temp = path.with_suffix(".frq.tmp")
-            verified = verify_frequency_source(payload, audio)
-            temp.write_bytes(payload)
-            temp.replace(path)
-        _, avg_f0, frames = verified
+        # FREQ0003 has no source checksum. Different signals can have identical
+        # frame amplitudes, so a request to generate FRQs always measures pitch.
+        filtered = sosfiltfilt(pitch_filter(highpass), audio)
+        pitch = engine.f0(filtered)
+        centers = np.arange(pitch.size) * HOP
+        radius = RATE // 100
+        left = np.clip(centers - radius, 0, filtered.size)
+        right = np.clip(centers + radius, 0, filtered.size)
+        energy = np.r_[0.0, np.cumsum(filtered ** 2)]
+        local_rms = np.sqrt(np.maximum(
+            (energy[right] - energy[left]) / np.maximum(right - left, 1), 0,
+        ))
+        threshold = 0.015 * np.percentile(local_rms, 90)
+        pitch[local_rms < max(threshold, 1e-6)] = 0.0
+        if not np.count_nonzero(pitch):
+            if wav.read_bytes() != source_bytes:
+                raise ValueError(f"WAV changed during frequency generation: {wav.name}")
+            result.append({"wav": wav.name, "status": "no voiced frames"})
+            path.unlink(missing_ok=True)
+            continue
+        amplitude = frequency_amplitude(audio)
+        if len(amplitude) != len(pitch):
+            raise ValueError(f"Pinned Worldline returned an unexpected pitch frame count: {wav.name}")
+        average_f0 = float(pitch[pitch > 0].mean())
+        payload = (
+            FRQ_HEADER.pack(b"FREQ0003", HOP, average_f0, bytes(16), pitch.size)
+            + np.column_stack((pitch, amplitude)).astype("<f8").tobytes()
+        )
+        _, avg_f0, frames = verify_frequency_source(payload, audio)
+        with NamedTemporaryFile(dir=path.parent, suffix=".frq.tmp", delete=False) as out:
+            temporary = Path(out.name)
+        try:
+            temporary.write_bytes(payload)
+            if wav.read_bytes() != source_bytes:
+                raise ValueError(f"WAV changed during frequency generation: {wav.name}")
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
         stats = {
             "wav": wav.name, "file": path.name, "frames": len(frames),
             "average_f0_hz": round(avg_f0, 3), "status": "validated",
@@ -370,7 +372,7 @@ def sequential(items: list[tuple[str, int, int, int]], start: int = 480) -> list
 # loaded project, so a note without them fails to load. Two flat points 5 ms
 # either side of the note start and a zero-length vibrato add no portamento or
 # vibrato of their own.
-NOTE_PITCH = {"data": [{"x": -5, "y": 0, "shape": "io"}, {"x": 5, "y": 0, "shape": "io"}], "snap_first": True}
+NOTE_PITCH = {"data": [{"x": -5, "y": 0, "shape": "io"}, {"x": 5, "y": 0, "shape": "io"}], "snap_first": False}
 NOTE_VIBRATO = {"length": 0, "period": 175, "depth": 25, "in": 10, "out": 10, "shift": 0, "drift": 0, "vol_link": 0}
 
 
@@ -649,7 +651,6 @@ def run_tests(
     original_bank: Path | None = None,
     ab_aliases: list[str] | None = None,
     frequency_data: bool = False,
-    refresh_frequency: bool = False,
     analysis: dict[str, dict] | None = None,
 ) -> dict:
     oto = read_oto(bank)
@@ -679,9 +680,9 @@ def run_tests(
     }
     original = read_oto(original_bank) if original_bank else None
     if frequency_data:
-        report["frequency_data"] = make_frequency_data(engine, oto, refresh_frequency, analysis)
+        report["frequency_data"] = make_frequency_data(engine, oto, analysis)
         if original:
-            report["original_frequency_data"] = make_frequency_data(engine, original, refresh_frequency, analysis)
+            report["original_frequency_data"] = make_frequency_data(engine, original, analysis)
     for key, notes in sections.items():
         if not notes:
             continue
@@ -748,8 +749,8 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--worldline", type=Path)
     parser.add_argument("--ab-alias", action="append")
-    parser.add_argument("--frequency-data", action="store_true")
-    parser.add_argument("--refresh-frequency", action="store_true")
+    parser.add_argument("--frequency-data", "--refresh-frequency", action="store_true",
+                        help="Generate fresh frequency files from the bank WAVs")
     parser.add_argument("--analysis", type=Path, help="Per-recording JSON for FRQ pitch cross-checks")
     args = parser.parse_args()
     if args.worldline:
@@ -758,10 +759,9 @@ def main() -> None:
             rows = json.loads(args.analysis.read_text(encoding="utf-8"))
             analysis = {r["filename"]: r for r in rows if r.get("filename")}
         run_tests(args.output, args.bank, Worldline(args.worldline), args.original_bank,
-                  args.ab_alias, args.frequency_data or args.refresh_frequency, args.refresh_frequency,
-                  analysis)
+                  args.ab_alias, args.frequency_data, analysis)
     else:
-        if args.frequency_data or args.refresh_frequency or args.original_bank:
+        if args.frequency_data or args.original_bank:
             parser.error("Frequency data and A/B rendering require --worldline")
         make_tests(args.output, primary_aliases(read_oto(args.bank)))
 

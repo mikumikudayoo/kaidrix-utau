@@ -22,9 +22,9 @@ OpenUtau keeps singers under `$XDG_DATA_HOME/OpenUtau/Singers` and its render ca
 
 ```sh
 export XDG_DATA_HOME=/tmp/ou-data XDG_CACHE_HOME=/tmp/ou-cache
-$H install bank.zip "$XDG_DATA_HOME/OpenUtau/Singers" shift_jis shift_jis   # the install dialog's defaults
+$H install bank.zip "$XDG_DATA_HOME/OpenUtau/Singers" utf-8 utf-8
 $H check                                    # otos, missing WAVs, voicebank checker errors per singer
-$H decode bank.zip shift_jis                # entry names as the installer would read them
+$H decode bank.zip utf-8                    # entry names as the installer would read them
 $H render project.ustx out.wav > placement.tsv
 ```
 

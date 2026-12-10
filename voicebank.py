@@ -45,29 +45,38 @@ EXTENDED.update({
     "いぇ": "ye", "うぁ": "wha", "うぃ": "wi", "うぇ": "we", "うぉ": "who",
     "くぁ": "kwa", "くぃ": "kwi", "くぇ": "kwe", "くぉ": "kwo",
     "ぐぁ": "gwa", "ぐぃ": "gwi", "ぐぇ": "gwe", "ぐぉ": "gwo",
-    "すぃ": "si", "ずぃ": "zi",
+    "すぃ": "swi", "ずぃ": "zwi",
     "つぁ": "tsa", "つぃ": "tsi", "つぇ": "tse", "つぉ": "tso",
-    "てぃ": "ti", "てゅ": "tyu", "とぅ": "tu",
-    "でぃ": "dhi", "でゅ": "dyu", "どぅ": "dwu",
+    "てぃ": "thi", "てゅ": "thu", "とぅ": "twu",
+    "でぃ": "dhi", "でゅ": "dhu", "どぅ": "dwu",
     "ふぁ": "fa", "ふぃ": "fi", "ふぇ": "fe", "ふぉ": "fo",
     "ふゃ": "fya", "ふゅ": "fyu", "ふょ": "fyo",
     "ゔ": "vu", "ゔぁ": "va", "ゔぃ": "vi", "ゔぇ": "ve", "ゔぉ": "vo",
     "ゔゃ": "vya", "ゔゅ": "vyu", "ゔょ": "vyo",
-    "ぢゃ": "dya", "ぢゅ": "dyu_yoon", "ぢょ": "dyo", "ぢぇ": "dye",
+    "ぢゃ": "dya", "ぢゅ": "dyu", "ぢょ": "dyo", "ぢぇ": "dye",
     "ゐ": "wyi", "ゑ": "wye", "っ": "cl",
 })
-# si, zi, ti and tu are distinct loanword syllables in this inventory.
+# Extended syllables use Japanese IME spellings (thi, twu, swi, zwi, thu, dhi,
+# dhu, dwu), which are unique. The spellings below name different syllables in
+# different conventions: Kunrei and IME read si/zi/ti/tu/di/du as し じ ち つ ぢ
+# づ and tyu/dyu as ちゅ ぢゅ, while many romaji UTAU lists read them as すぃ ずぃ
+# てぃ とぅ でぃ どぅ てゅ でゅ. A lyric in one convention would silently play
+# the other syllable, so the bank never emits them as aliases.
+AMBIGUOUS_ROMAJI = frozenset({"si", "zi", "ti", "tu", "di", "du", "tyu", "dyu"})
 EXTRA_ROMAJI = {
     "ふ": ("hu",), "じぇ": ("jye", "zye"), "しぇ": ("sye",), "ちぇ": ("tye",),
     "しょ": ("syo",), "しゃ": ("sya",), "しゅ": ("syu",), "じゃ": ("jya", "zya"),
     "じゅ": ("jyu", "zyu"), "じょ": ("jyo", "zyo"), "ちょ": ("tyo",), "ちゃ": ("tya",),
-    "うぉ": ("uwo",), "でゅ": ("dhu",), "ん": ("n'",), "息": ("br", "breath"),
+    "うぉ": ("uwo",), "ん": ("n'",), "息": ("br", "breath"),
 }
 # Near-universal modern standard Japanese pronunciation equivalents.
 EQUIVALENT = {"ぢ": "じ", "づ": "ず", "を": "お"}
 ROMAJI = CORE | EXTENDED
 FROM_ROMAJI = {romaji: kana for kana, romaji in ROMAJI.items()}
 FROM_ROMAJI.update({name: kana for kana, names in EXTRA_ROMAJI.items() for name in names})
+# A source file named with an ambiguous spelling stays unmapped for review.
+for _name in AMBIGUOUS_ROMAJI:
+    FROM_ROMAJI.pop(_name, None)
 
 # Onset pad base, pad cap, overlap ratio, vowel head base, vowel head cap.
 # Durations are in milliseconds.
@@ -309,18 +318,27 @@ def build_voicebank(bank_dir: Path, rows: list[dict]) -> dict:
     unmapped: list[str] = []
     folded: set[str] = set()
     for alias, group in sorted(groups.items()):
+        canonical = unicodedata.normalize("NFKC", alias).casefold()
+        ambiguous = canonical in AMBIGUOUS_ROMAJI
+        base_alias = f"review_{canonical}" if ambiguous else alias
         for idx, row in enumerate(sorted(group, key=_priority), 1):
             path = bank_dir / row["filename"]
-            primary = alias
-            if idx > 1 or primary.casefold() in folded:
+            primary = base_alias
+            occupied = primary.casefold() in folded or (ambiguous and primary in claimed_primary)
+            if idx > 1 or occupied:
                 i = max(2, idx)
-                primary = f"{alias}_alt{i}"
+                primary = f"{base_alias}_alt{i}"
                 while primary.casefold() in claimed_primary or primary.casefold() in folded:
                     i += 1
-                    primary = f"{alias}_alt{i}"
+                    primary = f"{base_alias}_alt{i}"
                 conflicts.append({"requested_alias": alias, "file": row["filename"], "assigned_alias": primary})
             if alias not in ROMAJI and not is_breath(alias):
                 unmapped.append(row["filename"])
+            kind = "recorded" if primary == alias else "alternate"
+            if is_breath(alias):
+                kind = "breath"
+            if ambiguous:
+                kind = "review"
             timing = make_oto(row, _inspect_wav(path)["duration_ms"] / 1000)
             with path.open("rb") as audio_file:
                 digest = hashlib.file_digest(audio_file, "sha256").hexdigest()
@@ -328,7 +346,7 @@ def build_voicebank(bank_dir: Path, rows: list[dict]) -> dict:
                 "filename": row["filename"],
                 "source_filename": row.get("source_filename", row["filename"]),
                 "primary_alias": primary,
-                "kind": "breath" if is_breath(alias) else ("alternate" if primary != alias else "recorded"),
+                "kind": kind,
                 "status": row.get("status"),
                 "sha256": digest,
                 **asdict(timing),
@@ -336,6 +354,8 @@ def build_voicebank(bank_dir: Path, rows: list[dict]) -> dict:
             folded.add(primary.casefold())
 
     def add_alias(alias: str, ref: str, kind: str) -> None:
+        if alias.casefold() in AMBIGUOUS_ROMAJI:
+            return
         if alias.casefold() not in folded and ref in entries:
             entries[alias] = {**entries[ref], "kind": kind}
             folded.add(alias.casefold())
@@ -412,9 +432,12 @@ def _write_readme(bank_dir: Path, entries: dict, coverage: dict) -> None:
         "| Hiragana or breath label | Main romaji | WAV | Source |\n"
         "| --- | --- | --- | --- |\n"
         f"{table}\n\n"
-        "The complete alias inventory and timings are in **alias-map.json**. The forms **si**, **zi**, "
-        "**ti**, and **tu** are reserved for すぃ, ずぃ, てぃ, and とぅ when present. "
-        "Use **shi**, **ji**, **chi**, and **tsu** for し, じ, ち, and つ. "
+        "The complete alias inventory and timings are in **alias-map.json**. Romaji aliases follow Japanese IME "
+        "spelling: **shi**, **ji**, **chi**, **tsu** for し, じ, ち, つ and **swi**, **zwi**, **thi**, **twu**, **thu**, "
+        "**dhi**, **dhu**, **dwu** for すぃ, ずぃ, てぃ, とぅ, てゅ, でぃ, でゅ, どぅ. The spellings **si**, **zi**, **ti**, "
+        "**tu**, **di**, **du**, **tyu** and **dyu** mean different syllables in different romanization systems, "
+        "so they are not aliases and a note that uses one shows as missing. Use hiragana or an IME spelling instead. "
+        "A recording named with an ambiguous spelling is listed in `alias-map.json` under a review alias. "
         "A breath can be entered as 息, **br**, or **breath** when available.\n\n"
         "## Timing\n\n"
         "The UTF-8 oto columns are alias, offset, fixed consonant, cutoff, preutterance, and overlap. "

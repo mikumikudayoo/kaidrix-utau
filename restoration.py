@@ -36,6 +36,14 @@ class RestoreConfig:
     max_gain_db: float = 3.0
     peak_headroom_dbfs: float = -1.0
     attenuate_external_artifacts: bool = True
+    # Rumble below the voice's fundamental (handling, desk or HVAC noise) that is
+    # nearly as strong as the voice makes Worldline resynthesize the vowel as noise.
+    subfundamental_highpass: bool = True
+    subfundamental_cutoff_hz: float = 120.0
+    subfundamental_max_cutoff_ratio: float = 0.5
+    subfundamental_min_f0_hz: float = 200.0
+    subfundamental_trigger_db: float = -6.0
+    subfundamental_max_voice_change_db: float = 0.05
     output_sample_rate: int = 44100
 
 
@@ -191,6 +199,56 @@ def _reduce_noise(x, sr, interval, vowel_onset, onset, release_start, speech_end
     return x + (wet[:len(x)] - x) * weight
 
 
+def _band_db(x, sr, lo, hi):
+    if len(x) < 2048:
+        return None
+    frequencies, power = signal.welch(x, sr, nperseg=min(8192, len(x)))
+    band = (frequencies >= lo) & (frequencies < hi)
+    return 10 * math.log10(max(float(np.sum(power[band])), 1e-16)) if np.any(band) else None
+
+
+def _subfundamental_highpass(y, sr, stable, f0, cfg):
+    """Remove rumble within the measured stable vowel and retain dry articulation.
+
+    Returns (filtered or None, cutoff, rumble level relative to the voice band,
+    voice-band level change). F0 is the lowest measured stable pitch, so a
+    brief lower pitch cannot be hidden by a higher median. The zero-phase
+    filter is only accepted when the stable voice band changes by at most
+    `subfundamental_max_voice_change_db`.
+    """
+    if f0 is None or not math.isfinite(f0) or f0 < cfg.subfundamental_min_f0_hz or stable.stop - stable.start < round(0.14 * sr):
+        return None, None, None, None
+    cutoff = min(cfg.subfundamental_cutoff_hz, cfg.subfundamental_max_cutoff_ratio * f0)
+    if not 20 < cutoff < sr / 2:
+        return None, None, None, None
+    vowel = y[stable]
+    rumble = _band_db(vowel, sr, 20.0, cutoff)
+    voice = _band_db(vowel, sr, 1.25 * cutoff, 8000.0)
+    if rumble is None or voice is None:
+        return None, cutoff, None, None
+    relative = rumble - voice
+    if relative <= cfg.subfundamental_trigger_db:
+        return None, cutoff, relative, None
+    voice_band = _band_db(vowel, sr, 0.8 * f0, 8000.0)
+    if voice_band is None:
+        return None, cutoff, relative, None
+    sos = signal.butter(4, cutoff, btype="highpass", fs=sr, output="sos")
+    filtered_vowel = signal.sosfiltfilt(sos, y)[stable]
+    # Crossfade inside the measured region, leaving prevoicing, the attack,
+    # and the release dry even when their pitch is below the stable vowel.
+    fade_frames = min(max(2, round(0.02 * sr)), len(vowel) // 2)
+    weight = np.ones(len(vowel))
+    weight[:fade_frames] = _smoothstep(np.linspace(0, 1, fade_frames))
+    weight[-fade_frames:] = weight[:fade_frames][::-1]
+    mixed_vowel = vowel + (filtered_vowel - vowel) * weight
+    change = _band_db(mixed_vowel, sr, 0.8 * f0, 8000.0) - voice_band
+    if abs(change) > cfg.subfundamental_max_voice_change_db:
+        return None, cutoff, relative, change
+    filtered = y.copy()
+    filtered[stable] = mixed_vowel
+    return filtered, cutoff, relative, change
+
+
 def _attenuate_artifacts(x, sr, row, onset, end):
     changes = []
     if onset is None or end is None:
@@ -334,6 +392,25 @@ def restore(source, destination, row, config=None):
             changes = _attenuate_artifacts(y, sr, row, protected_onset, speech_end)
             if changes:
                 actions.append("external transient attenuation")
+    rumble_cutoff = rumble_db = rumble_voice_change = None
+    if not breath and cfg.subfundamental_highpass and enough_vowel and vowel is not None:
+        timing_overrides = row.get("timing_overrides", {})
+        measured_start = timing_overrides.get("stable_start_s", {}).get("measured", stable_start)
+        measured_end = timing_overrides.get("stable_end_s", {}).get("measured", stable_end)
+        filter_region = slice(0, 0)
+        if measured_start is not None and measured_end is not None:
+            # An override may shrink the safe region but cannot expand it past
+            # the interval from which the minimum pitch was measured.
+            filter_region = slice(round(max(vowel, stable_start, measured_start) * sr),
+                                  round(min(stable_end, measured_end) * sr))
+        f0 = row.get("minimum_stable_f0_hz")
+        filtered, rumble_cutoff, rumble_db, rumble_voice_change = _subfundamental_highpass(y, sr, filter_region, f0, cfg)
+        if filtered is not None:
+            y = filtered
+            actions.append("sub-fundamental rumble high-pass")
+        else:
+            rumble_cutoff = None
+    if not breath:
         if cfg.level_quiet_samples and enough_vowel and evaluation is not None:
             vowel_level = _db(_rms(y[stable]))
             snr = vowel_level - _db(_rms(y[evaluation]))
@@ -376,4 +453,7 @@ def restore(source, destination, row, config=None):
         "restoration_protected_onset_s": protected_onset,
         "restoration_gain_db": gain_db,
         "restoration_artifacts_attenuated": changes,
+        "restoration_subfundamental_db": rumble_db,
+        "restoration_highpass_hz": rumble_cutoff,
+        "restoration_highpass_voice_change_db": rumble_voice_change,
     }

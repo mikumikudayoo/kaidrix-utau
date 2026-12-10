@@ -10,7 +10,9 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
+import unicodedata
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
@@ -133,14 +135,79 @@ def _validate_restoration_config(options):
     return config
 
 
+TIMING_FIELDS = ("consonant_onset_s", "vowel_onset_s", "stable_start_s", "stable_end_s", "useful_end_s")
+CONFIDENCE = {"low", "medium", "high"}
+
+
+def load_private_overrides(path):
+    """Read recording-specific landmark corrections kept outside the repository.
+
+    Each entry must pin the SHA-256 of the source recording it was measured on
+    and say why it exists, so a retake or a different file never inherits it.
+    """
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or type(data.get("schema")) is not int or data["schema"] != 1 or not isinstance(data.get("overrides"), dict):
+        raise ConfigurationError("Private overrides need schema 1 and an overrides object")
+    entries = {}
+    for filename, entry in data["overrides"].items():
+        if not isinstance(entry, dict):
+            raise ConfigurationError(f"Private override for {filename} must be an object")
+        missing = [key for key in ("sha256", "reason", "evidence", "confidence")
+                   if not isinstance(entry.get(key), str) or not entry[key].strip()]
+        if missing:
+            raise ConfigurationError(f"Private override for {filename} lacks {', '.join(missing)}")
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", entry["sha256"]):
+            raise ConfigurationError(f"Private override for {filename} needs a valid SHA-256")
+        if entry["confidence"] not in CONFIDENCE:
+            raise ConfigurationError(f"Private override for {filename} has unknown confidence {entry['confidence']}")
+        timing = entry.get("timing", {})
+        if not isinstance(timing, dict) or any(key not in TIMING_FIELDS for key in timing):
+            raise ConfigurationError(f"Private override for {filename} has invalid timing fields")
+        if not timing and "status" not in entry:
+            raise ConfigurationError(f"Private override for {filename} changes nothing")
+        if not isinstance(entry.get("needs_human_review"), bool):
+            raise ConfigurationError(f"Private override for {filename} must say whether it still needs human review")
+        previous = entry.get("previous", {})
+        if not isinstance(previous, dict) or not previous.keys() <= timing.keys():
+            raise ConfigurationError(f"Private override for {filename} lists previous values for fields it does not change")
+        if any(type(value) not in (int, float) or not math.isfinite(value) or value < 0
+               for value in (*timing.values(), *previous.values())):
+            raise ConfigurationError(f"Private override for {filename} needs finite nonnegative timing values")
+        normalized = unicodedata.normalize("NFC", filename)
+        if normalized in entries:
+            raise ConfigurationError(f"Private override filenames collide after NFC normalization: {filename}")
+        entries[normalized] = {**entry, "sha256": entry["sha256"].lower()}
+    return entries
+
+
+def merge_overrides(config, private):
+    """Private entries replace any repository entry for the same recording."""
+    return {**config, "overrides": {**config.get("overrides", {}), **private}}
+
+
 def _analyze_and_restore(source, processed, filename, alias, config, override):
     row = analyze(source, alias)
+    applied = {}
     for field, value in override.get("timing", {}).items():
-        if field not in {"consonant_onset_s", "vowel_onset_s", "stable_start_s", "stable_end_s", "useful_end_s"}:
+        if field not in TIMING_FIELDS:
             raise ConfigurationError(f"Unknown timing override {field}")
-        if not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= row["duration_s"]:
+        if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= row["duration_s"]:
             raise ConfigurationError(f"Invalid {field} override for {filename}")
+        applied[field] = {"measured": row[field], "override": value}
+        previous = override.get("previous", {}).get(field)
+        if previous is not None:
+            # The value the override was written against. If the automatic
+            # analysis has since moved, the override may no longer be needed.
+            applied[field]["previous"] = previous
+            applied[field]["analysis_moved"] = abs(row[field] - previous) > 0.005
         row[field] = value
+    if applied:
+        # Keep the automatic measurement next to the replacement so every
+        # manual change can be reviewed and reverted from the analysis file.
+        row["timing_overrides"] = applied
+        order = [row[field] for field in ("consonant_onset_s", "vowel_onset_s", "stable_start_s", "stable_end_s")]
+        if any(b < a for a, b in zip(order, order[1:])) or row["useful_end_s"] < row["vowel_onset_s"]:
+            raise ConfigurationError(f"Timing overrides for {filename} put landmarks out of order")
     row["breath"] = bool(row.get("is_breath", row.get("breath", False)))
     restoration_config = config["restoration"] | override.get("restoration", {})
     restoration = restore(source, processed, row, _validate_restoration_config(restoration_config))
@@ -154,7 +221,8 @@ def process(task):
     filename = item["normalized_filename"]
     alias = normalize_alias(Path(filename).stem)
     override = config["overrides"].get(filename, {})
-    if override.get("sha256", item["sha256"]) != item["sha256"]:
+    stale = override.get("sha256", item["sha256"]) != item["sha256"]
+    if stale:
         override = {}
     if item.get("input_error"):
         row = {
@@ -162,6 +230,8 @@ def process(task):
             "breath": is_breath(alias), "flags": [], "artifacts": [], "actions": [],
             "restoration_applied": False,
         }
+        if stale:
+            row["stale_override"] = True
         row["status"], row["reasons"] = classify(row, config, override)
         return row, None
     key = sha256(json.dumps([signature, item["sha256"], filename, override], sort_keys=True).encode()).hexdigest()
@@ -179,6 +249,12 @@ def process(task):
     row["alias"] = alias
     if override.get("evidence"):
         row["review_evidence"] = override["evidence"]
+    if override.get("reason") and override.get("timing"):
+        row["timing_override_reason"] = override["reason"]
+        row["timing_override_confidence"] = override.get("confidence")
+        row["timing_override_needs_human_review"] = override.get("needs_human_review")
+    if stale:
+        row["stale_override"] = True
     row["status"], row["reasons"] = classify(row, config, override)
     return row, processed
 
@@ -234,6 +310,8 @@ def build(args):
     delivery = root / "deliverables"
     delivery.mkdir(parents=True, exist_ok=True)
     config = json.loads(args.config.read_text(encoding="utf-8"))
+    if getattr(args, "overrides", None):
+        config = merge_overrides(config, load_private_overrides(args.overrides))
     _validate_restoration_config(config["restoration"])
     manifest = preserve(args.source, root, args.inventory)
     if manifest["failures"]:
@@ -297,6 +375,12 @@ def build(args):
             "dependencies": versions,
             "validation": validation,
             "archive_sha256": checksum(stage / "kaidrix-voicebank.zip"),
+            "timing_overrides_applied": sorted(row["filename"] for row in rows if row.get("timing_overrides")),
+            "stale_overrides": sorted(row["filename"] for row in rows if row.get("stale_override")),
+            "overrides_awaiting_review": sorted(row["filename"] for row in rows
+                                                if row.get("timing_overrides") and row.get("timing_override_needs_human_review")),
+            "overrides_where_analysis_moved": sorted(row["filename"] for row in rows
+                                                     if any(v.get("analysis_moved") for v in row.get("timing_overrides", {}).values())),
         }
         write_json(stage / "build-summary.json", summary)
         for name in ("Kaidrix", "diagnostics", "kaidrix-voicebank.zip", "alias-map.json",
@@ -318,6 +402,8 @@ def main():
     parser.add_argument("--root", type=Path, required=True, help="Private archive and output directory")
     parser.add_argument("--inventory", type=Path, help="Drive inventory if WAVs are stored under Drive IDs")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--overrides", type=Path,
+                        help="Private JSON of recording-specific landmark corrections (never commit it)")
     parser.add_argument("--jobs", type=int, default=min(6, os.cpu_count() or 1))
     parser.add_argument("--skip-plots", action="store_true", help="Use for intermediate runs")
     build(parser.parse_args())

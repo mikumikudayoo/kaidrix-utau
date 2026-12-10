@@ -64,6 +64,8 @@ def persist(source, dest, digest, readonly=True):
     if dest.exists():
         if checksum(dest) != digest:
             raise ValueError(f"Existing copy failed verification: {dest}")
+        if readonly and os.name == "nt":
+            dest.chmod(0o400)
         return
     with NamedTemporaryFile(dir=dest.parent, delete=False) as temporary:
         staging = Path(temporary.name)
@@ -72,15 +74,22 @@ def persist(source, dest, digest, readonly=True):
     try:
         if checksum(staging) != digest:
             raise ValueError(f"Source changed while being copied: {source.name}")
-        if readonly:
+        if readonly and os.name != "nt":
             staging.chmod(0o400)
         try:
-            os.link(staging, dest)
+            if os.name == "nt":
+                # Windows rename is exclusive and removes the staging name.
+                # A read-only hard link could prevent staging cleanup.
+                staging.rename(dest)
+            else:
+                os.link(staging, dest)
         except FileExistsError:
             if checksum(dest) != digest:
                 raise
     finally:
-        staging.unlink()
+        staging.unlink(missing_ok=True)
+    if readonly and os.name == "nt":
+        dest.chmod(0o400)
 
 
 def inventory(source, metadata=None):

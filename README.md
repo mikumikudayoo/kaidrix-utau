@@ -31,6 +31,24 @@ Clicks and narrowband chirps over the held vowel are reported as `possible_click
 
 To update a recording, substitute the new WAV in the private input directory and run the same command. The content-addressed cache reuses analysis and restoration for unchanged source hashes, analysis code, dependencies, and audio options. Output is rebuilt so aliases and artifacts reflect the full current input. An unreadable or inconsistent cache entry is recomputed from the working copy. The installable ZIP uses fixed entry timestamps, so identical inputs give an identical archive SHA-256. Keep the source name, including decomposed Unicode spelling, if preserving the original inventory. Use a configuration copy with `--config` to adjust restoration thresholds or specify evidence-backed per-file timing and status overrides. Any `status` override requires a written `reason`. Settings are keyed by NFC filename. Set `sha256` on an override to apply it only to that exact take. Keep recording-specific overrides in a private configuration file. Pitch is analyzed without modifying the samples' pitch.
 
+Recording-specific landmark corrections can also live in a separate private file passed with `--overrides private/overrides.json`. Do not commit that file. Its format is `{"schema": 1, "overrides": {"<NFC filename>.wav": {...}}}`. Each entry needs:
+
+- `sha256` of the source take, so a retake never inherits it;
+- `timing` with any of `consonant_onset_s`, `vowel_onset_s`, `stable_start_s`, `stable_end_s`, `useful_end_s`;
+- `reason`, `evidence`, and `confidence` (`low`, `medium` or `high`);
+- `previous`: when available, the earlier automatic value of each changed field, so a reader can see what was replaced;
+- `needs_human_review`: `true` until someone has listened and accepted the change, then `false`.
+
+Private entries replace config entries for the same file. The build:
+
+- refuses landmarks out of order;
+- stores each automatic value next to its override under `timing_overrides` in `sample-analysis.json`;
+- lists applied and stale overrides in `build-summary.json`, with `overrides_awaiting_review` (entries still marked `needs_human_review`) and `overrides_where_analysis_moved` (entries whose automatic value now differs from `previous`, so the override may no longer be needed).
+
+Overrides are part of the cache key, so incremental rebuilds keep them.
+
+Romaji aliases follow Japanese IME spelling. `si zi ti tu di du tyu dyu` name different syllables in Kunrei/IME and in romaji UTAU lists, so these lyrics are unavailable. A WAV whose name uses one of those spellings keeps its filename and gets a `review_*` alias pending label review. Use hiragana, or `swi zwi thi twu dhi dwu thu dhu` for すぃ ずぃ てぃ とぅ でぃ どぅ てゅ でゅ. See `CV_OTO_REFINEMENT.md`.
+
 ## Synthesis and sealing
 
 `synthesis.py` can create USTX test projects without a renderer. To render locally, use `--worldline` with the official Linux x64 native library from OpenUtau [build/0.1.539](https://github.com/stakira/OpenUtau/releases/tag/build%2F0.1.539) for the pinned headless reproduction. Use the Linux release's `libworldline.so` or the pinned library below. The script checks the library hash before calling native code. [Official pinned Worldline library](https://raw.githubusercontent.com/openutau/OpenUtau/build/0.1.539/runtimes/linux-x64/native/libworldline.so) The headless test exercises OpenUtau's actual Classic resampler through its native API.
@@ -48,11 +66,12 @@ python seal.py "$PRIVATE_ROOT"
 python reports.py "$PRIVATE_ROOT"
 ```
 
-The frequency files are generated on the working bank. The sealing step recreates the installable ZIP and verifies the extracted file bytes and oto entries. The source voicebank WAVs remain at their original pitch.
+The `--frequency-data` option generates fresh frequency files on the working bank from its current WAVs. The sealing step requires frequency files for pitched recordings, recreates the installable ZIP and verifies the extracted file bytes and oto entries. The source voicebank WAVs remain at their original pitch.
 
 ## Test in OpenUtau
 
-1. Choose **Tools → Install Singer**, select `kaidrix-voicebank.zip`, then open a supplied `.ustx` project.
+1. Choose **Tools → Install Singer**, select `kaidrix-voicebank.zip`, and choose **UTF-8** as the archive filename encoding. The ZIP flags its Japanese entry names as UTF-8. OpenUtau 0.1.576 on Windows gives the dialog's explicit selection precedence over the flag, so choose UTF-8 even for a sealed archive. Then open a supplied `.ustx` project. See “Installing” in `CV_OTO_REFINEMENT.md`.
+   After replacing WAVs inside an existing singer folder, run **Tools → Clear Cache** before rendering. OpenUtau names cached resampler output by file path and note settings, not by file content, so it can otherwise reuse audio rendered from the old WAVs.
 2. Select **Kaidrix** and **Default Phonemizer** on the track if your installation prompts for either. Choose **Classic** with the bundled **WORLDLINE** resampler, then render.
 3. Use the full coverage part to verify name resolution, then listen to vowels, quick CV transitions, repeated notes, pitch changes, and the melody. The A/B renders use identical notes and gain. Pay particular attention to pronunciation and the audio identified in the quality report.
 4. In **Tools → Singers**, open **Kaidrix** and inspect preutterance, overlap, and consonant landmarks for any suspicious entry.

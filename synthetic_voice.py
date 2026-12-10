@@ -46,6 +46,17 @@ def vowel(seconds, f0, rng, kind="a", cents=None, peak=0.12):
     return peak * y / np.max(np.abs(y))
 
 
+def voice_bar(seconds, f0, rng, peak=0.02, cutoff=400, order=4):
+    """Closed-tract phonation: the pulse train low-passed near F0, as in prevoicing or a voiced /z/."""
+    n = round(seconds * RATE)
+    phase = np.cumsum(np.full(n, f0 * (1 + 0.002 * rng.standard_normal()))) / RATE
+    pulses = np.zeros(n)
+    pulses[np.flatnonzero(np.diff(np.floor(phase)) > 0)] = 1.0
+    y = signal.sosfilt(signal.butter(order, cutoff, fs=RATE, output="sos"), signal.lfilter([1], [1, -0.85], pulses))
+    y = signal.sosfiltfilt(signal.butter(2, 50, btype="highpass", fs=RATE, output="sos"), y)
+    return peak * y / np.max(np.abs(y))
+
+
 def envelope(t, start, end, rise=0.05, fall=0.25):
     return np.clip((t - start) / rise, 0, 1) * np.clip((end - t) / fall, 0, 1)
 

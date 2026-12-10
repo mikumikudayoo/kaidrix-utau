@@ -29,7 +29,11 @@ class VoicebankTests(unittest.TestCase):
         self.assertEqual(normalize_alias("は\u309a"), "ぱ")
         self.assertEqual(normalize_alias("シャ"), "しゃ")
         self.assertEqual(normalize_alias("shi"), "し")
-        self.assertEqual(normalize_alias("si"), "すぃ")
+        self.assertEqual(normalize_alias("swi"), "すぃ")
+        self.assertEqual(normalize_alias("thi"), "てぃ")
+        # Ambiguous across Kunrei/IME and romaji UTAU lists: never guessed.
+        for ambiguous in ("si", "zi", "ti", "tu", "di", "du", "tyu", "dyu"):
+            self.assertEqual(normalize_alias(ambiguous), ambiguous)
         vowel = make_oto(sample("あ.wav", "あ", onset=0.28, vowel=0.28))
         plosive = make_oto(sample("か.wav", "か"))
         palatalized = make_oto(sample("きゃ.wav", "きゃ"))
@@ -56,12 +60,35 @@ class VoicebankTests(unittest.TestCase):
             aliases = validate_voicebank(bank)["aliases"]
             self.assertEqual(aliases["ぢ"], "じ.wav")
             self.assertEqual(aliases["づ"], "ず.wav")
-            self.assertEqual(aliases["di"], "じ.wav")
+            for ambiguous in ("di", "du", "ti", "tu", "si", "zi", "tyu", "dyu"):
+                self.assertNotIn(ambiguous, aliases)
             self.assertEqual(aliases["dhi"], "でぃ.wav")
             self.assertEqual(aliases["br"], "息.wav")
             self.assertEqual(aliases["い_alt2"], "take.wav")
             self.assertEqual(result["coverage"]["equivalent_aliases"], {"ぢ": "じ", "づ": "ず"})
             self.assertEqual(len(result["coverage"]["alias_conflicts"]), 1)
+
+    def test_ambiguous_source_labels_keep_their_wavs_under_review_aliases(self):
+        with tempfile.TemporaryDirectory() as folder:
+            bank = Path(folder)
+            labels = ("ti", "ZI", "\uff44\uff49", "review_ti", "\u3066\u3043")
+            rows = [sample(f"{label}.wav", label) for label in labels]
+            for row in rows:
+                wav_fixture(bank, row["filename"])
+            original = {path.name: path.read_bytes() for path in bank.glob("*.wav")}
+            result = build_voicebank(bank, rows)
+
+            aliases = validate_voicebank(bank)["aliases"]
+            self.assertEqual(aliases["review_ti"], "review_ti.wav")
+            review_aliases = {"review_ti_alt2": "ti.wav", "review_zi": "ZI.wav", "review_di": "\uff44\uff49.wav"}
+            for alias, filename in review_aliases.items():
+                self.assertEqual(aliases[alias], filename)
+                self.assertEqual(result["aliases"][alias]["kind"], "review")
+            for label in labels[:3]:
+                self.assertNotIn(label, aliases)
+                self.assertIn(f"{label}.wav", result["coverage"]["unmapped_recordings"])
+            self.assertEqual(aliases["thi"], "\u3066\u3043.wav")
+            self.assertEqual({path.name: path.read_bytes() for path in bank.glob("*.wav")}, original)
 
     def test_signed_cutoff_and_overlap_and_corrupt_reference(self):
         with tempfile.TemporaryDirectory() as folder:

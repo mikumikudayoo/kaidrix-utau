@@ -211,16 +211,21 @@ class BuildTests(unittest.TestCase):
         measured = rows["い.wav"]["consonant_onset_s"]
         target = round(measured - 0.02, 3)
         overrides = Path(self.temp.name) / "overrides.json"
-        entry = {"sha256": digest, "timing": {"consonant_onset_s": target},
-                 "reason": "test", "evidence": "synthetic", "confidence": "high"}
+        entry = {"sha256": digest, "timing": {"consonant_onset_s": target}, "previous": {"consonant_onset_s": measured},
+                 "reason": "test", "evidence": "synthetic", "confidence": "high", "needs_human_review": True}
         overrides.write_text(json.dumps({"schema": 1, "overrides": {"い.wav": entry}}), encoding="utf-8")
-        build(argparse.Namespace(source=self.source, root=root, inventory=None, config=self.config,
-                                 overrides=overrides, jobs=2, skip_plots=True))
-        rows = {r["filename"]: r for r in json.loads(
-            (root / "deliverables" / "sample-analysis.json").read_text(encoding="utf-8"))}
-        self.assertEqual(rows["い.wav"]["consonant_onset_s"], target)
-        self.assertEqual(rows["い.wav"]["timing_overrides"]["consonant_onset_s"],
-                         {"measured": measured, "override": target})
+        # Twice: the second, incremental build reuses the cache and must keep the override.
+        for _ in range(2):
+            build(argparse.Namespace(source=self.source, root=root, inventory=None, config=self.config,
+                                     overrides=overrides, jobs=2, skip_plots=True))
+            rows = {r["filename"]: r for r in json.loads(
+                (root / "deliverables" / "sample-analysis.json").read_text(encoding="utf-8"))}
+            self.assertEqual(rows["い.wav"]["consonant_onset_s"], target)
+            self.assertEqual(rows["い.wav"]["timing_overrides"]["consonant_onset_s"],
+                             {"measured": measured, "override": target, "previous": measured, "analysis_moved": False})
+            summary = json.loads((root / "deliverables" / "build-summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["overrides_awaiting_review"], ["い.wav"])
+            self.assertEqual(summary["overrides_where_analysis_moved"], [])
         oto = (root / "deliverables" / "Kaidrix" / "oto.ini").read_text(encoding="utf-8")
         self.assertIn("い.wav=い,", oto)
         # An override pinned to another recording is ignored and reported, never applied.
@@ -234,12 +239,18 @@ class BuildTests(unittest.TestCase):
 
     def test_private_overrides_need_provenance(self):
         overrides = Path(self.temp.name) / "bad-overrides.json"
+        complete = {"sha256": "a" * 64, "timing": {"vowel_onset_s": 0.5}, "reason": "r", "evidence": "e",
+                    "confidence": "low", "needs_human_review": True}
         for entry in ({"sha256": "a" * 64, "timing": {"vowel_onset_s": 0.5}},
-                      {"sha256": "a" * 64, "timing": {"vowel_onset_s": 0.5}, "reason": "r",
-                       "evidence": "e", "confidence": "certain"}):
+                      complete | {"confidence": "certain"},
+                      {k: v for k, v in complete.items() if k != "needs_human_review"},
+                      complete | {"needs_human_review": "yes"},
+                      complete | {"previous": {"stable_start_s": 0.4}}):
             overrides.write_text(json.dumps({"schema": 1, "overrides": {"い.wav": entry}}), encoding="utf-8")
             with self.assertRaises(ConfigurationError):
                 load_private_overrides(overrides)
+        overrides.write_text(json.dumps({"schema": 1, "overrides": {"い.wav": complete}}), encoding="utf-8")
+        self.assertIn("い.wav", load_private_overrides(overrides))
 
     def test_seal_accepts_frequency_files_for_pitched_wavs_only(self):
         root = Path(self.temp.name) / "seal"

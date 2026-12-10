@@ -128,3 +128,71 @@ class RestorationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SubfundamentalRumbleTests(unittest.TestCase):
+    """Rumble below the voice that rivals the voice band is removed; the voice is not touched."""
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.source = Path(work.name) / "recorded.wav"
+        self.destination = Path(work.name) / "rendered.wav"
+        self.sr = 44100
+        self.t = np.arange(self.sr * 3) / self.sr
+        self.rng = np.random.default_rng(7)
+        self.row = {
+            "consonant_onset_s": 0.65, "vowel_onset_s": 0.83, "stable_start_s": 0.98, "stable_end_s": 1.68,
+            "useful_end_s": 1.94, "release_start_s": 1.68, "speech_end_s": 2.13,
+            "noise_windows_s": [[0.08, 0.48], [2.39, 2.87]],
+        }
+
+    def voice(self, f0):
+        envelope = np.clip((self.t - 0.83) / 0.10, 0, 1) * np.clip((2.13 - self.t) / 0.40, 0, 1)
+        harmonics = sum(0.12 / k * np.sin(2 * np.pi * k * f0 * self.t) for k in range(1, 9))
+        return envelope * harmonics
+
+    def rumble(self, level_db):
+        sos = signal.butter(4, 80, btype="lowpass", fs=self.sr, output="sos")
+        noise = signal.sosfiltfilt(sos, self.rng.normal(size=len(self.t)))
+        stable = slice(int(0.98 * self.sr), int(1.68 * self.sr))
+        target = np.sqrt(np.mean(self.voice(255)[stable] ** 2)) * 10 ** (level_db / 20)
+        return noise * target / np.sqrt(np.mean(noise[stable] ** 2))
+
+    def run_restore(self, audio, **row):
+        wavfile.write(self.source, self.sr, np.round(np.clip(audio, -1, 0.99) * 32768).astype(np.int16))
+        metrics = restore(self.source, self.destination, self.row | row, {"denoise": False})
+        _, rendered = wavfile.read(self.destination)
+        return metrics, rendered.astype(float) / 32768
+
+    @staticmethod
+    def band(x, sr, lo, hi):
+        f, p = signal.welch(x, sr, nperseg=8192)
+        return 10 * np.log10(np.sum(p[(f >= lo) & (f < hi)]))
+
+    def test_strong_rumble_is_removed_and_voice_band_kept(self):
+        audio = self.voice(255) + self.rumble(0.0)
+        metrics, out = self.run_restore(audio, median_f0_hz=255.0)
+        self.assertIn("sub-fundamental rumble high-pass", metrics["actions"], metrics)
+        self.assertEqual(metrics["restoration_highpass_hz"], 120.0)
+        self.assertGreater(metrics["restoration_subfundamental_db"], -12)
+        self.assertLessEqual(abs(metrics["restoration_highpass_voice_change_db"]), 0.1)
+        stable = slice(int(0.98 * self.sr), int(1.68 * self.sr))
+        x = audio[stable]; y = out[stable]
+        self.assertLess(self.band(y, self.sr, 20, 100) - self.band(x, self.sr, 20, 100), -15)
+        self.assertAlmostEqual(self.band(y, self.sr, 200, 8000), self.band(x, self.sr, 200, 8000), delta=0.15)
+
+    def test_weak_rumble_is_left_alone(self):
+        metrics, _ = self.run_restore(self.voice(255) + self.rumble(-30.0), median_f0_hz=255.0)
+        self.assertNotIn("sub-fundamental rumble high-pass", metrics["actions"])
+        self.assertIsNone(metrics["restoration_highpass_hz"])
+        self.assertLess(metrics["restoration_subfundamental_db"], -12)
+
+    def test_low_voice_is_never_highpassed(self):
+        # A 150 Hz voice has harmonics too close to the cutoff; the filter must not run.
+        metrics, _ = self.run_restore(self.voice(150) + self.rumble(0.0), median_f0_hz=150.0)
+        self.assertNotIn("sub-fundamental rumble high-pass", metrics["actions"])
+
+    def test_breath_is_untouched(self):
+        metrics, _ = self.run_restore(self.voice(255) + self.rumble(0.0), median_f0_hz=255.0, is_breath=True)
+        self.assertNotIn("sub-fundamental rumble high-pass", metrics["actions"])

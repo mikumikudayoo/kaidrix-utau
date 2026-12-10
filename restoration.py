@@ -36,6 +36,14 @@ class RestoreConfig:
     max_gain_db: float = 3.0
     peak_headroom_dbfs: float = -1.0
     attenuate_external_artifacts: bool = True
+    # Rumble below the voice's fundamental (handling, desk or HVAC noise) that is
+    # nearly as strong as the voice makes Worldline resynthesize the vowel as noise.
+    subfundamental_highpass: bool = True
+    subfundamental_cutoff_hz: float = 120.0
+    subfundamental_max_cutoff_ratio: float = 0.5
+    subfundamental_min_f0_hz: float = 200.0
+    subfundamental_trigger_db: float = -12.0
+    subfundamental_max_voice_change_db: float = 0.1
     output_sample_rate: int = 44100
 
 
@@ -191,6 +199,41 @@ def _reduce_noise(x, sr, interval, vowel_onset, onset, release_start, speech_end
     return x + (wet[:len(x)] - x) * weight
 
 
+def _band_db(x, sr, lo, hi):
+    if len(x) < 2048:
+        return None
+    frequencies, power = signal.welch(x, sr, nperseg=min(8192, len(x)))
+    band = (frequencies >= lo) & (frequencies < hi)
+    return _db(float(np.sum(power[band]))) if np.any(band) else None
+
+
+def _subfundamental_highpass(y, sr, stable, f0, cfg):
+    """Remove rumble below the voice when it rivals the voice band.
+
+    Returns (filtered or None, cutoff, rumble level relative to the voice band,
+    voice-band level change). The filter is zero-phase and only accepted when the
+    voice band (from 0.8 x F0 up) of the sustained vowel changes by at most
+    `subfundamental_max_voice_change_db`.
+    """
+    if not f0 or f0 < cfg.subfundamental_min_f0_hz or stable.stop - stable.start < round(0.14 * sr):
+        return None, None, None, None
+    cutoff = min(cfg.subfundamental_cutoff_hz, cfg.subfundamental_max_cutoff_ratio * f0)
+    vowel = y[stable]
+    rumble = _band_db(vowel, sr, 20.0, cutoff)
+    voice = _band_db(vowel, sr, 1.25 * cutoff, 8000.0)
+    if rumble is None or voice is None:
+        return None, cutoff, None, None
+    relative = rumble - voice
+    if relative <= cfg.subfundamental_trigger_db:
+        return None, cutoff, relative, None
+    sos = signal.butter(4, cutoff, btype="highpass", fs=sr, output="sos")
+    filtered = signal.sosfiltfilt(sos, y)
+    change = _band_db(filtered[stable], sr, 0.8 * f0, 8000.0) - _band_db(vowel, sr, 0.8 * f0, 8000.0)
+    if abs(change) > cfg.subfundamental_max_voice_change_db:
+        return None, cutoff, relative, change
+    return filtered, cutoff, relative, change
+
+
 def _attenuate_artifacts(x, sr, row, onset, end):
     changes = []
     if onset is None or end is None:
@@ -334,6 +377,16 @@ def restore(source, destination, row, config=None):
             changes = _attenuate_artifacts(y, sr, row, protected_onset, speech_end)
             if changes:
                 actions.append("external transient attenuation")
+    rumble_cutoff = rumble_db = rumble_voice_change = None
+    if not breath and cfg.subfundamental_highpass:
+        f0 = row.get("median_f0_hz", row.get("f0_median_hz"))
+        filtered, rumble_cutoff, rumble_db, rumble_voice_change = _subfundamental_highpass(y, sr, stable, f0, cfg)
+        if filtered is not None:
+            y = filtered
+            actions.append("sub-fundamental rumble high-pass")
+        else:
+            rumble_cutoff = None
+    if not breath:
         if cfg.level_quiet_samples and enough_vowel and evaluation is not None:
             vowel_level = _db(_rms(y[stable]))
             snr = vowel_level - _db(_rms(y[evaluation]))
@@ -376,4 +429,7 @@ def restore(source, destination, row, config=None):
         "restoration_protected_onset_s": protected_onset,
         "restoration_gain_db": gain_db,
         "restoration_artifacts_attenuated": changes,
+        "restoration_subfundamental_db": rumble_db,
+        "restoration_highpass_hz": rumble_cutoff,
+        "restoration_highpass_voice_change_db": rumble_voice_change,
     }

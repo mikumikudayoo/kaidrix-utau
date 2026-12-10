@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import ctypes as C
 import hashlib
 import json
@@ -365,6 +366,19 @@ def sequential(items: list[tuple[str, int, int, int]], start: int = 480) -> list
     return notes
 
 
+# OpenUtau 0.1.539 dereferences note.pitch and note.vibrato while validating a
+# loaded project, so a note without them fails to load. Two flat points 5 ms
+# either side of the note start and a zero-length vibrato add no portamento or
+# vibrato of their own.
+NOTE_PITCH = {"data": [{"x": -5, "y": 0, "shape": "io"}, {"x": 5, "y": 0, "shape": "io"}], "snap_first": True}
+NOTE_VIBRATO = {"length": 0, "period": 175, "depth": 25, "in": 10, "out": 10, "shift": 0, "drift": 0, "vol_link": 0}
+
+
+def ustx_note(note: Note) -> dict:
+    # Fresh copies, so the YAML has no anchors or aliases.
+    return vars(note) | {"pitch": copy.deepcopy(NOTE_PITCH), "vibrato": dict(NOTE_VIBRATO)}
+
+
 def write_ustx(path: Path, title: str, sections: dict[str, list[Note]]) -> None:
     parts = []
     position = 0
@@ -378,7 +392,7 @@ def write_ustx(path: Path, title: str, sections: dict[str, list[Note]]) -> None:
             "track_no": 0,
             "position": position,
             "duration": duration,
-            "notes": [vars(note) for note in notes],
+            "notes": [ustx_note(note) for note in notes],
         })
         position += duration
     project = {

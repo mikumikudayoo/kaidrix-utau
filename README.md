@@ -35,13 +35,15 @@ Recording-specific landmark corrections can also live in a separate private file
 
 - `sha256` of the source take, so a retake never inherits it;
 - `timing` with any of `consonant_onset_s`, `vowel_onset_s`, `stable_start_s`, `stable_end_s`, `useful_end_s`;
-- `reason`, `evidence`, and `confidence` (`low`, `medium` or `high`).
+- `reason`, `evidence`, and `confidence` (`low`, `medium` or `high`);
+- `previous`: the automatic value of each changed field when the override was written, so a reader can see what was replaced;
+- `needs_human_review`: `true` until someone has listened and accepted the change, then `false`.
 
 Private entries replace config entries for the same file. The build:
 
 - refuses landmarks out of order;
 - stores each automatic value next to its override under `timing_overrides` in `sample-analysis.json`;
-- lists applied and stale overrides in `build-summary.json`.
+- lists applied and stale overrides in `build-summary.json`, with `overrides_awaiting_review` (entries still marked `needs_human_review`) and `overrides_where_analysis_moved` (entries whose automatic value now differs from `previous`, so the override may no longer be needed).
 
 Overrides are part of the cache key, so incremental rebuilds keep them.
 
@@ -68,7 +70,8 @@ The frequency files are generated on the working bank. The sealing step recreate
 
 ## Test in OpenUtau
 
-1. Choose **Tools → Install Singer**, select `kaidrix-voicebank.zip`, then open a supplied `.ustx` project.
+1. Choose **Tools → Install Singer**, select `kaidrix-voicebank.zip`, then open a supplied `.ustx` project. The sealed ZIP marks its file names as UTF-8, so the installer's default archive encoding works. If a ZIP made by another tool installs with garbled WAV names, see "Installing" in `CV_OTO_REFINEMENT.md`.
+   After replacing WAVs inside an existing singer folder, run **Tools → Clear Cache** before rendering. OpenUtau names cached resampler output by file path and note settings, not by file content, so it can otherwise reuse audio rendered from the old WAVs.
 2. Select **Kaidrix** and **Default Phonemizer** on the track if your installation prompts for either. Choose **Classic** with the bundled **WORLDLINE** resampler, then render.
 3. Use the full coverage part to verify name resolution, then listen to vowels, quick CV transitions, repeated notes, pitch changes, and the melody. The A/B renders use identical notes and gain. Pay particular attention to pronunciation and the audio identified in the quality report.
 4. In **Tools → Singers**, open **Kaidrix** and inspect preutterance, overlap, and consonant landmarks for any suspicious entry.

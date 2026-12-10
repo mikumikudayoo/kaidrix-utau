@@ -156,6 +156,11 @@ def load_private_overrides(path):
             raise ConfigurationError(f"Private override for {filename} has unknown confidence {entry['confidence']}")
         if not entry.get("timing") and "status" not in entry:
             raise ConfigurationError(f"Private override for {filename} changes nothing")
+        if not isinstance(entry.get("needs_human_review"), bool):
+            raise ConfigurationError(f"Private override for {filename} must say whether it still needs human review")
+        previous = entry.get("previous", {})
+        if not isinstance(previous, dict) or any(key not in entry.get("timing", {}) for key in previous):
+            raise ConfigurationError(f"Private override for {filename} lists previous values for fields it does not change")
         entries[unicodedata.normalize("NFC", filename)] = entry
     return entries
 
@@ -174,6 +179,12 @@ def _analyze_and_restore(source, processed, filename, alias, config, override):
         if not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= row["duration_s"]:
             raise ConfigurationError(f"Invalid {field} override for {filename}")
         applied[field] = {"measured": row[field], "override": value}
+        previous = override.get("previous", {}).get(field)
+        if previous is not None:
+            # The value the override was written against. If the automatic
+            # analysis has since moved, the override may no longer be needed.
+            applied[field]["previous"] = previous
+            applied[field]["analysis_moved"] = abs(row[field] - previous) > 0.005
         row[field] = value
     if applied:
         # Keep the automatic measurement next to the replacement so every
@@ -224,6 +235,7 @@ def process(task):
     if override.get("reason") and override.get("timing"):
         row["timing_override_reason"] = override["reason"]
         row["timing_override_confidence"] = override.get("confidence")
+        row["timing_override_needs_human_review"] = override.get("needs_human_review")
     if stale:
         row["stale_override"] = True
     row["status"], row["reasons"] = classify(row, config, override)
@@ -348,6 +360,10 @@ def build(args):
             "archive_sha256": checksum(stage / "kaidrix-voicebank.zip"),
             "timing_overrides_applied": sorted(row["filename"] for row in rows if row.get("timing_overrides")),
             "stale_overrides": sorted(row["filename"] for row in rows if row.get("stale_override")),
+            "overrides_awaiting_review": sorted(row["filename"] for row in rows
+                                                if row.get("timing_overrides") and row.get("timing_override_needs_human_review")),
+            "overrides_where_analysis_moved": sorted(row["filename"] for row in rows
+                                                     if any(v.get("analysis_moved") for v in row.get("timing_overrides", {}).values())),
         }
         write_json(stage / "build-summary.json", summary)
         for name in ("Kaidrix", "diagnostics", "kaidrix-voicebank.zip", "alias-map.json",

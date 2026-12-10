@@ -30,6 +30,12 @@ class SynthesisTest(unittest.TestCase):
             self.assertNotIn(
                 "の", [n["lyric"] for part in project["voice_parts"] for n in part["notes"]],
             )
+            # OpenUtau cannot load a note without pitch and vibrato blocks.
+            for part in project["voice_parts"]:
+                for note in part["notes"]:
+                    self.assertEqual(len(note["pitch"]["data"]), 2)
+                    self.assertIn("snap_first", note["pitch"])
+                    self.assertEqual(note["vibrato"]["length"], 0)
 
     def test_frequency_format_detects_malformed_data(self):
         frame = np.array([[250, 1000], [0, 36]], dtype="<f8").tobytes()
